@@ -1,8 +1,9 @@
 {
   "id": "miruro-anime",
   "name": "Miruro Anime",
-  "version": "1.1.1",
-  "apiVersion": 6,
+  "version": "1.2.0",
+  "apiVersion": 9,
+  "fetchHosts": "any",
   "entry": "plugin.js",
   "description": "Catálogo de anime de Miruro con búsqueda, tendencias, estrenos, episodios y reproducción en subtitulado o doblaje.",
   "author": "comunidad",
@@ -201,6 +202,7 @@
           "confirmEn": "Clear saved cookies and local cache?"
         }
       ]
-    }
+    },
+    "25": {}
   }
 }

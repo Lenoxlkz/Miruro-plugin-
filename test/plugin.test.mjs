@@ -369,3 +369,107 @@ test("streamed /watch __data.json resolves Promise chunks into sourcesData", asy
   assert.equal(src.tracks[0].providers[0].servers[0].streams[0].url, "https://cdn.example/m/abc.m3u8");
   assert.equal(decoded.merged.episodesData.episodes[0].title, "Asteroid Blues");
 });
+
+// ---- soft subtitles (ASS served behind an image extension) ----
+
+// Minimal devalue flattener: every value gets its own slot, objects/arrays point at slots.
+function devalueFlatten(root) {
+  const out = [];
+  const walk = (v) => {
+    if (v === null) return -1;
+    const i = out.length;
+    out.push(null);
+    if (Array.isArray(v)) out[i] = v.map(walk);
+    else if (typeof v === "object") {
+      const o = {};
+      for (const k of Object.keys(v)) o[k] = walk(v[k]);
+      out[i] = o;
+    } else out[i] = v;
+    return i;
+  };
+  walk(root);
+  return out;
+}
+
+const SAMPLE_ASS = [
+  "[Script Info]",
+  "ScriptType: v4.00+",
+  "",
+  "[V4+ Styles]",
+  "Format: Name, Fontname",
+  "Style: Default,Arial",
+  "",
+  "[Events]",
+  "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+  "Dialogue: 0,0:00:05.20,0:00:07.00,Default,,0,0,0,,{\\i1}Hola,{\\i0} mundo\\N¿Qué tal? <ok>",
+  "Dialogue: 0,0:00:01.00,0:00:02.50,Default,,0,0,0,,Primero",
+  "Dialogue: 0,0:00:03.00,0:00:04.00,Sign,,0,0,0,,{\\p1}m 0 0 l 10 10{\\p0}",
+].join("\n");
+
+test("assToVtt converts dialogue, strips tags and sorts cues", async () => {
+  const { assToVtt, sniffSubtitle } = await import("../src/api/subtitles.js");
+  assert.equal(sniffSubtitle(SAMPLE_ASS), "ass");
+  assert.equal(sniffSubtitle("WEBVTT\n\n00:00.000 --> 00:01.000\nx"), "vtt");
+  assert.equal(sniffSubtitle("1\n00:00:01,000 --> 00:00:02,000\nx\n"), "srt");
+  const vtt = assToVtt(SAMPLE_ASS);
+  assert.equal(
+    vtt,
+    "WEBVTT\n\n00:00:01.000 --> 00:00:02.500\nPrimero\n\n00:00:05.200 --> 00:00:07.000\nHola, mundo\n¿Qué tal? &lt;ok&gt;\n",
+  );
+});
+
+test("resolve prefers soft subs and inlines ASS (.jpeg) as WebVTT text", async () => {
+  const sources = {
+    episodeNumber: 1,
+    providerOrder: ["sun"],
+    tracks: [
+      {
+        track: "sub",
+        providers: [{ provider: "sun", subtitles: [], servers: [{ server: "h", headers: { Referer: "https://ultracloud.example/", Origin: "https://ultracloud.example" }, embed: null, streams: [{ url: "https://cdn.example/h.m3u8", format: "hls" }] }] }],
+      },
+      {
+        track: "ssub",
+        providers: [{
+          provider: "sun",
+          subtitles: [
+            { language: "es", label: "Spanish", file: "https://subs.example/es.jpeg", format: "ass", default: false },
+            { language: "en", label: "English", file: "https://subs.example/en.vtt", format: "vtt", default: true },
+            { language: "ar", label: "Arabic", file: "https://subs.example/ar.ass", format: "ass", default: false },
+          ],
+          servers: [{ server: "s", headers: { Referer: "https://ultracloud.example/", Origin: "https://ultracloud.example" }, embed: null, streams: [{ url: "https://cdn.example/s.m3u8", format: "hls" }] }],
+        }],
+      },
+    ],
+  };
+  const body = [
+    JSON.stringify({ type: "data", nodes: [{ type: "data", data: [{ sourcesData: 1, episodeNumber: 2 }, ["Promise", 3], 1, 9] }] }),
+    JSON.stringify({ type: "chunk", id: 9, data: devalueFlatten(sources) }),
+  ].join("\n");
+
+  const subRequests = [];
+  const base = createFixtureFetch();
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.hostname === "subs.example") {
+      subRequests.push({ url, headers: init.headers || {} });
+      return new Response(SAMPLE_ASS, { status: 200, headers: { "content-type": "image/jpeg" } });
+    }
+    if (u.pathname.startsWith("/watch/")) return jsonResponse(body);
+    return base(url, init);
+  };
+  const { kino } = createKino(manifest, { fetchImpl, config: { audioPref: "sub" } });
+  const { plugin } = await loadPlugin(join(ROOT, "plugin.js"), kino);
+  const raw = await plugin.resolve("vtupV7d-fI4muvuKv11-3-_mTsTFvLjA::black-clover-season-2::1::sub");
+  const checked = checkOutput("resolve", raw, manifest);
+  assert.equal(checked.drops.length, 0, JSON.stringify(checked.drops));
+  assert.equal(checked.value.url, "https://cdn.example/s.m3u8", "soft-sub stream comes first");
+  const subs = checked.value.subtitles;
+  assert.equal(subs.length, 2, "only es/en/pt are offered");
+  assert.equal(subs[0].lang, "es");
+  assert.equal(subs[0].format, "vtt");
+  assert.ok(subs[0].text.startsWith("WEBVTT"));
+  assert.ok(subs[0].text.includes("Hola, mundo"));
+  assert.equal(subs[1].url, "https://subs.example/en.vtt");
+  assert.equal(subRequests.length, 1, "a plain .vtt is not downloaded");
+  assert.equal(subRequests[0].headers.Origin || subRequests[0].headers.origin, "https://ultracloud.example");
+});

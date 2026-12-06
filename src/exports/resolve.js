@@ -4,6 +4,7 @@
 import { withExportMiddleware } from "../core/middleware.js";
 import { MiruroError, ERROR_KIND } from "../core/errors.js";
 import { logger } from "../core/logger.js";
+import { materializeSubtitles } from "../api/subtitles.js";
 import { BASE_URL, getAuthHeaders, isMiruroHost } from "../core/http.js";
 import {
   fetchWatch,
@@ -33,7 +34,8 @@ function findSourcesData(merged, nodes) {
 }
 
 function trackPlan(audio) {
-  return audio === "dub" ? ["dub", "sub", "ssub"] : ["sub", "ssub", "dub"];
+  // Soft subs first (selectable language, converted from ASS when needed), then burned-in, then the other audio.
+  return audio === "dub" ? ["dub", "ssub", "sub"] : ["ssub", "sub", "dub"];
 }
 
 function headerValue(h, name) {
@@ -63,8 +65,7 @@ function pickSubtitles(subs) {
       const s = subs[i];
       const file = typeof s?.file === "string" ? s.file.trim() : "";
       if (!file.startsWith("https://") || subtitleLang(s) !== order[o]) continue;
-      const lower = file.split("?")[0].toLowerCase();
-      out.push({ lang: order[o], url: file, format: lower.endsWith(".srt") ? "srt" : "vtt" });
+      out.push({ lang: order[o], url: file, format: String(s?.format || "").toLowerCase() });
       if (out.length >= 6) return out;
     }
   }
@@ -80,6 +81,8 @@ function collectCandidates(sourcesData, audio) {
   };
   const seen = new Set();
   const out = [];
+  // A soft-sub stream with none of our languages would play with no subtitles at all: keep it as a last resort.
+  const bare = [];
   const plan = trackPlan(audio);
   for (let t = 0; t < plan.length; t++) {
     for (let i = 0; i < tracks.length; i++) {
@@ -103,7 +106,7 @@ function collectCandidates(sourcesData, audio) {
             const origin = headerValue(srv.headers, "Origin");
             if (referer) headers.Referer = referer;
             if (origin) headers.Origin = origin;
-            out.push({
+            (tr.track === "ssub" && subs.length === 0 ? bare : out).push({
               url,
               mime: format === "hls" ? "application/x-mpegURL" : "video/mp4",
               headers,
@@ -115,7 +118,7 @@ function collectCandidates(sourcesData, audio) {
       }
     }
   }
-  return out;
+  return out.concat(bare);
 }
 
 function buildAudioAlternatives(id, slug, ep, currentAudio) {
@@ -167,9 +170,10 @@ export const resolve = withExportMiddleware("resolve", async (ctx, ref, options 
       headers: { ...c.headers, ...(authHeaders["User-Agent"] ? { "User-Agent": authHeaders["User-Agent"] } : {}) },
     });
     const primary = candidates[0];
+    const subtitles = await materializeSubtitles(primary.subtitles, primary.headers, ctx.corrId);
     return {
       ...toStream(primary),
-      ...(primary.subtitles.length ? { subtitles: primary.subtitles } : {}),
+      ...(subtitles.length ? { subtitles } : {}),
       alternatives: [
         ...candidates.slice(1).map(toStream),
         ...buildAudioAlternatives(parsed.id, parsed.slug, ep, audio),

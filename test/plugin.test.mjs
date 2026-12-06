@@ -500,7 +500,8 @@ test("search reads /search/__data.json items and its cursor", async () => {
   assert.ok(checked.value.items[0].poster.startsWith("https://"));
   assert.ok(checked.value.next && checked.value.next.startsWith("c1_"));
   const req = seen.find((u) => u.pathname === "/search/__data.json");
-  assert.equal(req.searchParams.get("query"), "slime", "Miruro reads ?query= now");
+  assert.equal(req.searchParams.get("q"), "slime", "Miruro reads ?q= (query= answers 400)");
+  assert.equal(req.searchParams.get("query"), null);
   assert.ok(!seen.some((u) => u.pathname === "/api/search/browse"), "API fallback not needed");
 });
 
@@ -564,7 +565,7 @@ test("search falls back to Kino's hidden browser page when Cloudflare blocks the
   const checked = checkOutput("search", raw, manifest);
   assert.equal(checked.drops.length, 0, JSON.stringify(checked.drops));
   assert.equal(pages.length, 1);
-  assert.equal(pages[0].url, "https://miruro.cx/search?query=slime");
+  assert.equal(pages[0].url, "https://miruro.cx/search?q=slime");
   assert.ok(checked.value.items.length >= 5);
   assert.equal(checked.value.items[0].title, "That Time I Got Reincarnated as a Slime");
   assert.ok(checked.value.items[0].poster.startsWith("https://s4.anilist.co/"));
@@ -591,6 +592,7 @@ test("Horario on the screen draws a timetable: day headings and each show with e
   assert.ok(heads.length >= 1, "day headings");
   assert.match(tiles[0].subtitle, /^(Episodio \d+|Nuevo episodio) · (SUB|DUB)$/);
   assert.equal(tiles[0].trailing.timeFormat, "clock");
+  if (tiles[0].leading) assert.equal(tiles[0].leading.style.w, 48, "small fixed thumbnail, not a full-width poster");
   assert.ok(!col.some((n) => /^herocard$/i.test(n.type)), "no hero on Horario");
 });
 

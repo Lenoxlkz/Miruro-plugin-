@@ -296,6 +296,7 @@ export async function httpGetJson(path, options = {}) {
         status: resp.status,
         attempt,
         ms,
+        body: String(text || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 70),
       });
       lastErr = new MiruroError(
         isRateLimited ? "rate_limited" : "unavailable",

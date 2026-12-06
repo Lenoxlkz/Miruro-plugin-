@@ -214,16 +214,20 @@ export function buildScheduleList(items, nowMs = Date.now()) {
       subtitleEn: `${epEn} · ${a.track || "SUB"}`,
       ...(poster
         ? {
+            // A fixed 48 dp thumbnail: without `w` the image takes the whole row (huge posters, text pushed aside).
             leading: {
               type: "Image",
               url: poster,
               aspect: "2:3",
+              fit: "cover",
+              w: 48,
+              radius: "small",
               alt: it.title,
               ...(it.headers ? { headers: it.headers } : {}),
             },
           }
         : {}),
-      trailing: { type: "Text", time: a.at, timeFormat: "clock", style: "label", bold: true },
+      trailing: { type: "Text", time: a.at, timeFormat: "clock", style: "label", bold: true, maxLines: 1, minWidth: 64, textAlign: "end" },
       onTap: { event: "openDetail", arg: it.ref },
     });
   }

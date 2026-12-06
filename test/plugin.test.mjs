@@ -505,7 +505,7 @@ test("search reads /search/__data.json items and its cursor", async () => {
   assert.ok(checked.value.items[0].poster.startsWith("https://"));
   assert.ok(checked.value.next && checked.value.next.startsWith("c1_"));
   const req = seen.find((u) => u.pathname === "/search/__data.json");
-  assert.equal(req.searchParams.get("q"), "slime");
+  assert.equal(req.searchParams.get("query"), "slime", "Miruro reads ?query= now");
   assert.ok(!seen.some((u) => u.pathname === "/api/search/browse"), "API fallback not needed");
 });
 
@@ -542,4 +542,59 @@ test("schedule lists each show once at its next sub/dub episode with chips", asy
   const first = checked.value.items[0];
   assert.match(first.badges[0], /^EP \d+ · (SUB|DUB)$/);
   assert.match(first.badges[1], /^(en|hace) /);
+});
+
+test("search falls back to Kino's hidden browser page when Cloudflare blocks the data route", async () => {
+  const html = readFileSync(join(ROOT, "test/real/search_page.html"), "utf8");
+  const pages = [];
+  const blocked = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === "/search/__data.json" || u.pathname === "/api/search/browse") {
+      return new Response("<title>Just a moment...</title>", { status: 403, headers: { "content-type": "text/html", "cf-mitigated": "challenge" } });
+    }
+    return createFixtureFetch()(url, init);
+  };
+  const { kino } = createKino(manifest, { fetchImpl: blocked });
+  const kinoWithBrowser = {
+    ...kino,
+    browser: {
+      page: async (url, opts) => {
+        pages.push({ url, opts });
+        return { html, finalUrl: url, status: 200, truncated: false };
+      },
+    },
+  };
+  const { plugin } = await loadPlugin(join(ROOT, "plugin.js"), kinoWithBrowser);
+  const raw = await plugin.search({ q: "slime" });
+  const checked = checkOutput("search", raw, manifest);
+  assert.equal(checked.drops.length, 0, JSON.stringify(checked.drops));
+  assert.equal(pages.length, 1);
+  assert.equal(pages[0].url, "https://miruro.cx/search?query=slime");
+  assert.ok(checked.value.items.length >= 5);
+  assert.equal(checked.value.items[0].title, "That Time I Got Reincarnated as a Slime");
+  assert.ok(checked.value.items[0].poster.startsWith("https://s4.anilist.co/"));
+  assert.match(checked.value.items[0].ref, /^QKwpHmBDzrKNxymyVFkhmyJaB14Ohzw2::tensei-shitara-slime-datta-ken/);
+
+  // The screen's own search cannot open hidden pages: it hands the query to Kino's search instead of looping on verification.
+  const out = await plugin.screenEvent({ name: "runSearch", value: "slime", state: { tab: "search" }, route: { name: "main" } });
+  assert.equal(JSON.stringify(out.go), JSON.stringify({ search: { q: "slime" } }));
+  assert.equal(out.state.cfExpired, false);
+});
+
+test("Horario on the screen draws a timetable: day headings and each show with episode and local time", async () => {
+  const { kino } = createKino(manifest, { fetchImpl: realFetch() });
+  const { plugin } = await loadPlugin(join(ROOT, "plugin.js"), kino);
+  const ev = await plugin.screenEvent({ name: "selectCategory", value: "schedule", state: { tab: "home", category: "trending" }, route: { name: "main" } });
+  assert.equal(ev.state.category, "schedule");
+  const tree = await plugin.screen({ route: { name: "main", params: {} }, state: ev.state, device: "phone", lang: "es" });
+  const checked = checkScreenTree(tree, "es", undefined, { allowSeries: true, settings: manifest.settings, apiVersion: 20 });
+  assert.equal(checked.dropped.length, 0, JSON.stringify(checked.dropped));
+  const col = checked.tree.body.children[0].children;
+  const tiles = col.filter((n) => /^listtile$/i.test(n.type));
+  const heads = col.filter((n) => /^text$/i.test(n.type) && typeof n.key === "string" && n.key.startsWith("day_"));
+  assert.ok(tiles.length >= 1, "schedule rows");
+  assert.ok(heads.length >= 1, "day headings");
+  assert.match(tiles[0].subtitle, /^(Episodio \d+|Nuevo episodio) · (SUB|DUB)$/);
+  assert.equal(tiles[0].trailing.timeFormat, "clock");
+  assert.ok(!col.some((n) => /^herocard$/i.test(n.type)), "no hero on Horario");
 });

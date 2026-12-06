@@ -168,6 +168,74 @@ function buildSkeletonGrid() {
   };
 }
 
+const WEEKDAYS_ES = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
+const WEEKDAYS_EN = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+
+function dayKey(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+
+function dayLabel(ms, nowMs) {
+  const d = new Date(ms);
+  const today = new Date(nowMs);
+  const startToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+  const startDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diff = Math.round((startDay - startToday) / 86400000);
+  const date = `${d.getDate()}/${d.getMonth() + 1}`;
+  if (diff === 0) return { es: `Hoy · ${date}`, en: `Today · ${date}` };
+  if (diff === 1) return { es: `Mañana · ${date}`, en: `Tomorrow · ${date}` };
+  if (diff === -1) return { es: `Ayer · ${date}`, en: `Yesterday · ${date}` };
+  return { es: `${WEEKDAYS_ES[d.getDay()]} · ${date}`, en: `${WEEKDAYS_EN[d.getDay()]} · ${date}` };
+}
+
+/** Horario as a timetable: one heading per day, then each show with its episode and local airing time. */
+export function buildScheduleList(items, nowMs = Date.now()) {
+  const nodes = [];
+  let lastDay = "";
+  let i = 0;
+  for (const it of items.slice(0, 60)) {
+    const a = it.airing;
+    if (!a || !(a.at > 0)) continue;
+    const key = dayKey(a.at);
+    if (key !== lastDay) {
+      lastDay = key;
+      const label = dayLabel(a.at, nowMs);
+      nodes.push({ type: "Text", key: `day_${key}`, text: label.es, textEn: label.en, style: "h4", bold: true });
+    }
+    const ep = a.episode > 0 ? `Episodio ${a.episode}` : "Nuevo episodio";
+    const epEn = a.episode > 0 ? `Episode ${a.episode}` : "New episode";
+    const poster = it.poster;
+    nodes.push({
+      type: "ListTile",
+      key: `air_${i++}_${it.id}`,
+      title: it.title,
+      subtitle: `${ep} · ${a.track || "SUB"}`,
+      subtitleEn: `${epEn} · ${a.track || "SUB"}`,
+      ...(poster
+        ? {
+            leading: {
+              type: "Image",
+              url: poster,
+              aspect: "2:3",
+              alt: it.title,
+              ...(it.headers ? { headers: it.headers } : {}),
+            },
+          }
+        : {}),
+      trailing: { type: "Text", time: a.at, timeFormat: "clock", style: "label", bold: true },
+      onTap: { event: "openDetail", arg: it.ref },
+    });
+  }
+  return nodes;
+}
+
+function stripScreenOnly(item) {
+  if (!item || !item.airing) return item;
+  const { airing: _airing, ...rest } = item;
+  return rest;
+}
+
 function buildHomeBody(state, device) {
   const category = state.category || "trending";
   const items = Array.isArray(state.items?.[category]) ? state.items[category] : [];
@@ -212,6 +280,8 @@ function buildHomeBody(state, device) {
       onPressed: "retry",
       autofocus: true,
     });
+  } else if (category === "schedule" && items.some((it) => it && it.airing)) {
+    children.push(...buildScheduleList(items));
   } else {
     const featured = items[0];
     if (featured) {
@@ -245,7 +315,7 @@ function buildHomeBody(state, device) {
       type: "titleGrid",
       key: `grid_${category}`,
       columns: { compact: 2, medium: 4, expanded: 5 },
-      items: items.slice(0, 30).map(withScreenOpenArgs),
+      items: items.slice(0, 30).map(stripScreenOnly).map(withScreenOpenArgs),
     });
   }
 
@@ -780,7 +850,9 @@ async function loadCategoryData(category, ctx) {
   }
   if (category === "schedule") {
     const res = await fetchSchedule(ctx);
-    return res.items;
+    const byRef = new Map((Array.isArray(res.airing) ? res.airing : []).map((a) => [a.ref, a]));
+    // The screen draws Horario as a timetable: keep when each title airs next beside it.
+    return res.items.map((it) => (byRef.has(it.ref) ? { ...it, airing: byRef.get(it.ref) } : it));
   }
   const res = await fetchTrending({}, ctx);
   return res.items;
@@ -1000,12 +1072,32 @@ export const screenEvent = withScreenMiddleware(
       } catch (err) {
         const kind = err instanceof MiruroError ? err.kind : ERROR_KIND.INTERNAL;
         const kinoCode = err instanceof MiruroError ? err.kinoCode : "unavailable";
+        if (kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) {
+          // Cloudflare blocks the search data for plain requests no matter which cookies we send
+          // (they are bound to the WebView's TLS fingerprint). Kino's own search calls our
+          // `search` export, which may read the page through Kino's hidden browser instead.
+          markSessionExpired(false);
+          return {
+            go: { search: { q } },
+            state: {
+              tab: "search",
+              searchQuery: q,
+              searching: false,
+              cfExpired: false,
+              searchErrorKind: null,
+              searchErrorMessage: null,
+              searchResults: [],
+            },
+            toast: isEnglish()
+              ? "Opening Kino search for Miruro (it passes Cloudflare)."
+              : "Abriendo la búsqueda de Kino para Miruro (pasa Cloudflare).",
+          };
+        }
         return {
           state: {
             tab: "search",
             searchQuery: q,
             searching: false,
-            ...(kind === ERROR_KIND.CLOUDFLARE_CHALLENGE ? { cfExpired: true } : {}),
             searchErrorKind: kind,
             searchErrorMessage: buildUserMessage(kind, kinoCode),
           },
@@ -1064,6 +1156,36 @@ export const screenEvent = withScreenMiddleware(
             state: { detail, cfExpired: false },
             toast: isEnglish() ? "Session saved. Title updated." : "Sesión guardada. Ficha actualizada.",
           };
+        }
+      }
+
+      if (state.tab === "search" && state.searchQuery) {
+        const q = String(state.searchQuery).slice(0, 200);
+        try {
+          const res = await searchBrowse({ q, limit: 24, type: "ANIME" }, ctx);
+          return {
+            ...clearManualConfig,
+            state: {
+              cfExpired: false,
+              searchErrorKind: null,
+              searchErrorMessage: null,
+              searchResults: res.items,
+            },
+            toast: isEnglish() ? "Session saved. Search updated." : "Sesión guardada. Búsqueda actualizada.",
+          };
+        } catch (err) {
+          if (err instanceof MiruroError && err.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) {
+            markSessionExpired(false);
+            return {
+              ...clearManualConfig,
+              go: { search: { q } },
+              state: { cfExpired: false, searchErrorKind: null, searchErrorMessage: null },
+              toast: isEnglish()
+                ? "Miruro still blocks in-app search. Opening Kino search."
+                : "Miruro sigue bloqueando la búsqueda aquí. Abriendo la búsqueda de Kino.",
+            };
+          }
+          throw err;
         }
       }
 

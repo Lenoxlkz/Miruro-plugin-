@@ -1,7 +1,7 @@
 {
   "id": "miruro-anime",
   "name": "Miruro Anime",
-  "version": "1.3.0",
+  "version": "1.4.0",
   "apiVersion": 9,
   "fetchHosts": "any",
   "entry": "plugin.js",
@@ -16,7 +16,7 @@
     "s4.anilist.co"
   ],
   "streamHosts": "any",
-  "browser": true,
+  "browser": "pages",
   "capabilities": [
     "search",
     "home",

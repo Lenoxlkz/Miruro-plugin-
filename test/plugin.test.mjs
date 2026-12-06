@@ -473,3 +473,73 @@ test("resolve prefers soft subs and inlines ASS (.jpeg) as WebVTT text", async (
   assert.equal(subRequests.length, 1, "a plain .vtt is not downloaded");
   assert.equal(subRequests[0].headers.Origin || subRequests[0].headers.origin, "https://ultracloud.example");
 });
+
+// ---- real page data (miruro.cx, Nov 2026) for discover, search and schedule ----
+
+const realPage = (name) => readFileSync(join(ROOT, `test/real/${name}.json`), "utf8");
+
+function realFetch({ discover404 = false, onRequest = null } = {}) {
+  const base = createFixtureFetch();
+  return async (url, init = {}) => {
+    const u = new URL(url);
+    if (typeof onRequest === "function") onRequest(u);
+    if (u.pathname === "/discover/__data.json") {
+      return discover404 ? new Response("<html>404</html>", { status: 404, headers: { "content-type": "text/html" } }) : jsonResponse(realPage("discover"));
+    }
+    if (u.pathname === "/schedule/__data.json") return jsonResponse(realPage("schedule"));
+    if (u.pathname === "/search/__data.json") return jsonResponse(realPage("search"));
+    if (u.pathname === "/api/search/browse") return jsonResponse("blocked", 403);
+    return base(url, init);
+  };
+}
+
+test("search reads /search/__data.json items and its cursor", async () => {
+  const seen = [];
+  const { kino } = createKino(manifest, { fetchImpl: realFetch({ onRequest: (u) => seen.push(u) }) });
+  const { plugin } = await loadPlugin(join(ROOT, "plugin.js"), kino);
+  const raw = await plugin.search({ q: "slime" });
+  const checked = checkOutput("search", raw, manifest);
+  assert.equal(checked.drops.length, 0, JSON.stringify(checked.drops));
+  assert.equal(checked.value.items.length, 5);
+  assert.equal(checked.value.items[0].title, "That Time I Got Reincarnated as a Slime");
+  assert.ok(checked.value.items[0].poster.startsWith("https://"));
+  assert.ok(checked.value.next && checked.value.next.startsWith("c1_"));
+  const req = seen.find((u) => u.pathname === "/search/__data.json");
+  assert.equal(req.searchParams.get("q"), "slime");
+  assert.ok(!seen.some((u) => u.pathname === "/api/search/browse"), "API fallback not needed");
+});
+
+test("discover reads spotlights (camelCase) and picks; falls back to popular when the page is gone", async () => {
+  {
+    const { kino } = createKino(manifest, { fetchImpl: realFetch() });
+    const { plugin } = await loadPlugin(join(ROOT, "plugin.js"), kino);
+    const raw = await plugin.browse("discover", null);
+    const checked = checkOutput("browse", raw, manifest);
+    assert.equal(checked.drops.length, 0, JSON.stringify(checked.drops));
+    assert.ok(checked.value.items.length >= 5);
+    assert.equal(checked.value.items[0].title, "Biblia Koshodou no Jiken Techou");
+    assert.ok(checked.value.items.every((i) => typeof i.poster === "string"));
+  }
+  {
+    const { kino } = createKino(manifest, { fetchImpl: realFetch({ discover404: true }) });
+    const { plugin } = await loadPlugin(join(ROOT, "plugin.js"), kino);
+    const raw = await plugin.browse("discover", null);
+    const checked = checkOutput("browse", raw, manifest);
+    assert.equal(checked.value.items[0].title, "That Time I Got Reincarnated as a Slime");
+  }
+});
+
+test("schedule lists each show once at its next sub/dub episode with chips", async () => {
+  const { kino } = createKino(manifest, { fetchImpl: realFetch() });
+  const { plugin } = await loadPlugin(join(ROOT, "plugin.js"), kino);
+  const raw = await plugin.browse("schedule", null);
+  const checked = checkOutput("browse", raw, manifest);
+  assert.equal(checked.drops.length, 0, JSON.stringify(checked.drops));
+  const titles = checked.value.items.map((i) => i.title);
+  assert.deepEqual(titles.length, new Set(titles).size, "no duplicates");
+  assert.ok(titles.some((t) => /Aoki Denshou|Welsh/.test(t)));
+  assert.ok(!titles.some((t) => /Anpanman|Wu Shang/.test(t)), "raw-only shows are left out");
+  const first = checked.value.items[0];
+  assert.match(first.badges[0], /^EP \d+ · (SUB|DUB)$/);
+  assert.match(first.badges[1], /^(en|hace) /);
+});

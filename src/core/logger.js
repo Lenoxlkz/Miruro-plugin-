@@ -100,7 +100,7 @@ export function persistIssue(level, op, message, meta) {
       list = [];
     }
     list.push(line);
-    kino.storage.set(ISSUES_KEY, JSON.stringify(list.slice(-20)));
+    kino.storage.set(ISSUES_KEY, JSON.stringify(list.slice(-30)));
   } catch {
     // diagnostics never break a call
   }

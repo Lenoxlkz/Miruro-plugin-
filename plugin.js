@@ -70,6 +70,33 @@ function emitToKino(level, line) {
     else if (typeof console.log === "function") console.log(line);
   }
 }
+var ISSUES_KEY = "miruro_diag_issues";
+function persistIssue(level, op, message, meta2) {
+  try {
+    if (typeof kino === "undefined" || !kino.storage) return;
+    const metaText = Object.keys(meta2 || {}).map((k) => `${k}=${meta2[k]}`).join(" ");
+    const t = (/* @__PURE__ */ new Date()).toISOString().slice(11, 19);
+    const line = `${t} ${level[0]} ${op} ${scrubString(message)}${metaText ? " " + metaText : ""}`.slice(0, 140);
+    let list = [];
+    try {
+      list = JSON.parse(kino.storage.get(ISSUES_KEY) || "[]");
+      if (!Array.isArray(list)) list = [];
+    } catch {
+      list = [];
+    }
+    list.push(line);
+    kino.storage.set(ISSUES_KEY, JSON.stringify(list.slice(-12)));
+  } catch {
+  }
+}
+function readPersistedIssues() {
+  try {
+    const list = JSON.parse(typeof kino !== "undefined" && kino.storage && kino.storage.get(ISSUES_KEY) || "[]");
+    return Array.isArray(list) ? list.map(String) : [];
+  } catch {
+    return [];
+  }
+}
 function logEvent(level, op, corrId, message, meta2) {
   const safeLevel = level === "ERROR" || level === "WARN" ? level : "INFO";
   const cleanMeta = scrubMeta(meta2);
@@ -84,6 +111,7 @@ function logEvent(level, op, corrId, message, meta2) {
     message: scrubString(message),
     meta: cleanMeta
   });
+  if (safeLevel !== "INFO") persistIssue(safeLevel, op, message, cleanMeta);
   if (ringBuffer.length > MAX_RING_ENTRIES) {
     ringBuffer.splice(0, ringBuffer.length - MAX_RING_ENTRIES);
   }
@@ -2513,15 +2541,16 @@ function stripScreenOnly(item) {
   return rest;
 }
 function buildLogText() {
-  const lines = logger.getRecent(60).map((e) => {
-    const meta2 = e && e.meta ? Object.keys(e.meta).map((k) => `${k}=${e.meta[k]}`).join(" ") : "";
-    const t = new Date(Number(e?.ts) || 0).toISOString().slice(11, 19);
-    return `${t} ${e?.level || ""} ${e?.op || ""} ${e?.message || ""}${meta2 ? ` | ${meta2}` : ""}`;
-  });
-  const body = lines.join(" ¦ ");
-  const tail = body.length > 6e3 ? body.slice(body.length - 6e3) : body;
-  return `Miruro plugin log ${(/* @__PURE__ */ new Date()).toISOString()}
-${tail || "(vacío)"}`;
+  const issues = readPersistedIssues().slice().reverse();
+  const head = `Miruro ${(/* @__PURE__ */ new Date()).toISOString().slice(0, 16)}`;
+  let body = "";
+  for (const line of issues) {
+    const next = body ? `${body} ¦ ${line}` : line;
+    if (head.length + 1 + next.length > 490) break;
+    body = next;
+  }
+  return `${head}
+${body || "sin errores registrados"}`;
 }
 function buildHomeBody(state, device) {
   const category = state.category || "trending";
@@ -2769,6 +2798,14 @@ function buildSettingsBody(state) {
               text: `Eventos registrados: ${summary.total} · Errores: ${summary.errors} · Avisos: ${summary.warns}`,
               textEn: `Recorded events: ${summary.total} · Errors: ${summary.errors} · Warnings: ${summary.warns}`
             },
+            ...readPersistedIssues().slice(-6).reverse().map((line, i) => ({
+              type: "Text",
+              key: `diag_${i}`,
+              style: "caption",
+              color: "muted",
+              text: line,
+              textEn: line
+            })),
             {
               type: "TextButton",
               key: "copyLogBtn",

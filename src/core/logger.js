@@ -81,6 +81,40 @@ function emitToKino(level, line) {
   }
 }
 
+// Kino may start a fresh runtime for each call, so the in-memory ring can be empty when the settings tab
+// draws. Warnings and errors are also kept, short, in the plugin's storage (last 12).
+const ISSUES_KEY = "miruro_diag_issues";
+function persistIssue(level, op, message, meta) {
+  try {
+    if (typeof kino === "undefined" || !kino.storage) return;
+    const metaText = Object.keys(meta || {})
+      .map((k) => `${k}=${meta[k]}`)
+      .join(" ");
+    const t = new Date().toISOString().slice(11, 19);
+    const line = `${t} ${level[0]} ${op} ${scrubString(message)}${metaText ? " " + metaText : ""}`.slice(0, 140);
+    let list = [];
+    try {
+      list = JSON.parse(kino.storage.get(ISSUES_KEY) || "[]");
+      if (!Array.isArray(list)) list = [];
+    } catch {
+      list = [];
+    }
+    list.push(line);
+    kino.storage.set(ISSUES_KEY, JSON.stringify(list.slice(-12)));
+  } catch {
+    // diagnostics never break a call
+  }
+}
+
+export function readPersistedIssues() {
+  try {
+    const list = JSON.parse((typeof kino !== "undefined" && kino.storage && kino.storage.get(ISSUES_KEY)) || "[]");
+    return Array.isArray(list) ? list.map(String) : [];
+  } catch {
+    return [];
+  }
+}
+
 export function logEvent(level, op, corrId, message, meta) {
   const safeLevel = level === "ERROR" || level === "WARN" ? level : "INFO";
   const cleanMeta = scrubMeta(meta);
@@ -96,6 +130,7 @@ export function logEvent(level, op, corrId, message, meta) {
     message: scrubString(message),
     meta: cleanMeta,
   });
+  if (safeLevel !== "INFO") persistIssue(safeLevel, op, message, cleanMeta);
   if (ringBuffer.length > MAX_RING_ENTRIES) {
     ringBuffer.splice(0, ringBuffer.length - MAX_RING_ENTRIES);
   }

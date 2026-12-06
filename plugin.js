@@ -2932,45 +2932,25 @@ function buildDetailScreen(state) {
     const posterHeaders = item.poster ? getImageHeaders(item.poster) : void 0;
     const firstEp = episodes2[0] || null;
     const actionButtons = [];
-    if (firstEp) {
-      actionButtons.push({
-        type: "ElevatedButton",
-        key: "playFirstEpisode",
-        icon: "play",
-        labelText: episodes2.length > 1 ? `Reproducir Ep ${firstEp.number}` : "Reproducir ahora",
-        labelTextEn: episodes2.length > 1 ? `Play Ep ${firstEp.number}` : "Play now",
-        autofocus: true,
-        onPressed: {
-          go: {
-            play: {
-              ref: firstEp.ref,
-              kind: "episode",
-              id: sanitizeId(firstEp.id || `${item.id}-ep-${firstEp.number}`),
-              title: `${item.title} · Ep ${firstEp.number}`.slice(0, 140),
-              ...item.adult === true ? { adult: true } : {}
-            }
-          }
-        }
-      });
-    }
-    actionButtons.push({
-      type: firstEp ? "TextButton" : "ElevatedButton",
-      key: "openInKinoTitle",
-      icon: "movie",
-      labelText: "Abrir en Kino",
-      labelTextEn: "Open in Kino",
-      ...!firstEp ? { autofocus: true } : {},
-      onPressed: {
-        go: {
-          title: {
-            ref: item.ref,
-            kind: item.kind || "series",
-            id: sanitizeId(item.id),
-            title: item.title,
-            ...item.adult === true ? { adult: true } : {}
-          }
+    const openInKino = {
+      go: {
+        title: {
+          ref: item.ref,
+          kind: item.kind || "series",
+          id: sanitizeId(item.id),
+          title: item.title,
+          ...item.adult === true ? { adult: true } : {}
         }
       }
+    };
+    actionButtons.push({
+      type: "ElevatedButton",
+      key: "openInKinoTitle",
+      icon: "play",
+      labelText: "Abrir en Kino",
+      labelTextEn: "Open in Kino",
+      autofocus: true,
+      onPressed: openInKino
     });
     actionButtons.push({
       type: "TextButton",
@@ -3065,17 +3045,7 @@ function buildDetailScreen(state) {
           subtitle: `Episodio ${ep.number}`,
           subtitleEn: `Episode ${ep.number}`,
           leading: { type: "Icon", name: "play" },
-          onTap: {
-            go: {
-              play: {
-                ref: ep.ref,
-                kind: "episode",
-                id: sanitizeId(ep.id || `${item.id}-ep-${ep.number}`),
-                title: `${item.title} · Ep ${ep.number}`.slice(0, 140),
-                ...item.adult === true ? { adult: true } : {}
-              }
-            }
-          }
+          onTap: openInKino
         });
       }
     }

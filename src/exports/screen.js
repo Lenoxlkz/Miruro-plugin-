@@ -227,7 +227,7 @@ export function buildScheduleList(items, nowMs = Date.now()) {
             },
           }
         : {}),
-      trailing: { type: "Text", time: a.at, timeFormat: "clock", style: "label", bold: true, maxLines: 1, minWidth: 64, textAlign: "end" },
+      trailing: { type: "Text", time: a.at, timeFormat: "clock", style: "label", bold: true },
       onTap: { event: "openDetail", arg: it.ref },
     });
   }
@@ -522,7 +522,7 @@ function buildSettingsBody(state) {
               textEn: `Recorded events: ${summary.total} · Errors: ${summary.errors} · Warnings: ${summary.warns}`,
             },
             ...readPersistedIssues()
-              .slice(-6)
+              .slice(-10)
               .reverse()
               .map((line, i) => ({
                 type: "Text",

@@ -85,7 +85,7 @@ function persistIssue(level, op, message, meta2) {
       list = [];
     }
     list.push(line);
-    kino.storage.set(ISSUES_KEY, JSON.stringify(list.slice(-12)));
+    kino.storage.set(ISSUES_KEY, JSON.stringify(list.slice(-20)));
   } catch {
   }
 }
@@ -293,6 +293,41 @@ function withExportMiddleware(opName, handler, options = {}) {
     }
   };
 }
+function traceScreen(opName, payload, res, ms) {
+  try {
+    const st = payload?.state || {};
+    if (opName === "screenEvent") {
+      const s2 = res && res.state || {};
+      const items = s2.items ? Object.values(s2.items).map((v) => Array.isArray(v) ? v.length : 0).join("/") : "-";
+      const meta2 = {
+        ev: String(payload?.name || "?").slice(0, 16),
+        v: String(payload?.value ?? payload?.arg ?? "").slice(0, 14),
+        cat: s2.category || "-",
+        it: items,
+        res: Array.isArray(s2.searchResults) ? s2.searchResults.length : "-",
+        go: res && res.go ? Object.keys(res.go)[0] : "-",
+        ms
+      };
+      persistIssue("INFO", "ev", "", meta2);
+    } else {
+      const json = JSON.stringify(res || {});
+      let nodes = 0;
+      json.replace(/"type":/g, () => {
+        nodes++;
+        return "";
+      });
+      persistIssue("INFO", "draw", "", {
+        tab: st.tab || "home",
+        cat: st.category || "-",
+        n: nodes,
+        kb: Math.round(json.length / 1024),
+        stkb: Math.round(JSON.stringify(st).length / 1024),
+        ms
+      });
+    }
+  } catch {
+  }
+}
 function withScreenMiddleware(opName, handler, fallbackBuilder) {
   return async function wrappedScreen(payload = {}) {
     await null;
@@ -307,6 +342,7 @@ function withScreenMiddleware(opName, handler, fallbackBuilder) {
     try {
       const res = await handler(ctx, payload);
       logger.info(opName, corrId, "ok", { ms: Date.now() - t0 });
+      traceScreen(opName, payload, res, Date.now() - t0);
       return res;
     } catch (err) {
       const ms = Date.now() - t0;
@@ -2556,7 +2592,7 @@ function buildScheduleList(items, nowMs = Date.now()) {
           ...it.headers ? { headers: it.headers } : {}
         }
       } : {},
-      trailing: { type: "Text", time: a.at, timeFormat: "clock", style: "label", bold: true, maxLines: 1, minWidth: 64, textAlign: "end" },
+      trailing: { type: "Text", time: a.at, timeFormat: "clock", style: "label", bold: true },
       onTap: { event: "openDetail", arg: it.ref }
     });
   }
@@ -2825,7 +2861,7 @@ function buildSettingsBody(state) {
               text: `Eventos registrados: ${summary.total} · Errores: ${summary.errors} · Avisos: ${summary.warns}`,
               textEn: `Recorded events: ${summary.total} · Errors: ${summary.errors} · Warnings: ${summary.warns}`
             },
-            ...readPersistedIssues().slice(-6).reverse().map((line, i) => ({
+            ...readPersistedIssues().slice(-10).reverse().map((line, i) => ({
               type: "Text",
               key: `diag_${i}`,
               style: "caption",

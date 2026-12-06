@@ -236,6 +236,20 @@ function stripScreenOnly(item) {
   return rest;
 }
 
+function buildLogText() {
+  const lines = logger
+    .getRecent(60)
+    .map((e) => {
+      const meta = e && e.meta ? Object.keys(e.meta).map((k) => `${k}=${e.meta[k]}`).join(" ") : "";
+      const t = new Date(Number(e?.ts) || 0).toISOString().slice(11, 19);
+      return `${t} ${e?.level || ""} ${e?.op || ""} ${e?.message || ""}${meta ? ` | ${meta}` : ""}`;
+    });
+  // Kino copies at most 6 lines: one header line, then every event on one line separated by " ¦ ".
+  const body = lines.join(" ¦ ");
+  const tail = body.length > 6000 ? body.slice(body.length - 6000) : body;
+  return `Miruro plugin log ${new Date().toISOString()}\n${tail || "(vacío)"}`;
+}
+
 function buildHomeBody(state, device) {
   const category = state.category || "trending";
   const items = Array.isArray(state.items?.[category]) ? state.items[category] : [];
@@ -503,6 +517,14 @@ function buildSettingsBody(state) {
               canRequestFocus: true,
               text: `Eventos registrados: ${summary.total} · Errores: ${summary.errors} · Avisos: ${summary.warns}`,
               textEn: `Recorded events: ${summary.total} · Errors: ${summary.errors} · Warnings: ${summary.warns}`,
+            },
+            {
+              type: "TextButton",
+              key: "copyLogBtn",
+              icon: "copy",
+              labelText: "Copiar registro",
+              labelTextEn: "Copy log",
+              onPressed: { go: { copy: { text: buildLogText(), label: "Registro Miruro" } } },
             },
             ...(state.lastDiagnostic
               ? [
@@ -1072,11 +1094,11 @@ export const screenEvent = withScreenMiddleware(
       } catch (err) {
         const kind = err instanceof MiruroError ? err.kind : ERROR_KIND.INTERNAL;
         const kinoCode = err instanceof MiruroError ? err.kinoCode : "unavailable";
-        if (kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) {
-          // Cloudflare blocks the search data for plain requests no matter which cookies we send
-          // (they are bound to the WebView's TLS fingerprint). Kino's own search calls our
-          // `search` export, which may read the page through Kino's hidden browser instead.
-          markSessionExpired(false);
+        // Whatever stopped it (Cloudflare, a timeout, a page that moved), Kino's own search calls our
+        // `search` export, which may read the page through Kino's hidden browser; a screen event may not.
+        logger.warn("screenEvent", ctx.corrId || "-", "screen_search_handoff", { kind: String(kind) });
+        markSessionExpired(false);
+        if (q) {
           return {
             go: { search: { q } },
             state: {
@@ -1089,8 +1111,8 @@ export const screenEvent = withScreenMiddleware(
               searchResults: [],
             },
             toast: isEnglish()
-              ? "Opening Kino search for Miruro (it passes Cloudflare)."
-              : "Abriendo la búsqueda de Kino para Miruro (pasa Cloudflare).",
+              ? "Opening Kino search for Miruro."
+              : "Abriendo la búsqueda de Kino para Miruro.",
           };
         }
         return {

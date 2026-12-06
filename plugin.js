@@ -2,7 +2,7 @@
 
 // src/core/logger.js
 var MAX_MSG_CHARS = 280;
-var MAX_RING_ENTRIES = 40;
+var MAX_RING_ENTRIES = 80;
 var SENSITIVE_KEY_RE = /cookie|token|secret|pass|auth|clearance|session|xsrf|cf_bm|query|q$/i;
 var SENSITIVE_VAL_RE = /(cf_clearance|__cf_bm|XSRF-TOKEN|miruro_session|bearer|cookie|sessionid)=?[^\s;]{4,}/gi;
 var seq = 0;
@@ -270,7 +270,7 @@ function withScreenMiddleware(opName, handler, fallbackBuilder) {
     await null;
     const corrId = nextCorrelationId(opName);
     const t0 = Date.now();
-    const ctx = { op: opName, corrId, startedAt: t0 };
+    const ctx = { op: opName, corrId, startedAt: t0, deadline: t0 + 17e3 };
     logger.info(opName, corrId, "start", {
       route: payload?.route?.name || "main",
       event: payload?.name || "render",
@@ -656,8 +656,9 @@ async function httpGetJson(path, options = {}) {
   const corrId = options.corrId || "http";
   const op = options.op || "http";
   const shape = options.shape || null;
-  const timeoutMs = Math.max(2e3, Math.min(25e3, options.timeoutMs || 12e3));
+  const baseTimeoutMs = Math.max(2e3, Math.min(25e3, options.timeoutMs || 12e3));
   const maxAttempts = options.retries === 0 ? 1 : Math.min(4, Math.max(1, options.maxAttempts || 3));
+  const deadline = Number(options.deadline) > 0 ? Number(options.deadline) : 0;
   const url = path.startsWith("https://") ? path : `${BASE_URL}${path.startsWith("/") ? "" : "/"}${path}`;
   const pathOnly = (() => {
     try {
@@ -669,6 +670,12 @@ async function httpGetJson(path, options = {}) {
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const t0 = Date.now();
+    const left = deadline ? deadline - t0 : Infinity;
+    if (left < 2500) {
+      lastErr = lastErr || new MiruroError("unavailable", ERROR_KIND.TIMEOUT, `No time left for ${pathOnly}`);
+      break;
+    }
+    const timeoutMs = Math.max(2e3, Math.min(baseTimeoutMs, left - 1e3));
     const headers = stripOriginHeaders({ ...getAuthHeaders(url), ...options.headers || {} });
     let resp;
     try {
@@ -774,16 +781,6 @@ async function httpGetJson(path, options = {}) {
 var CACHE_TTL_MS = 5 * 60 * 1e3;
 var MAX_CACHE_KEYS = 20;
 var CACHE_INDEX_KEY = "miruro_cache_index";
-var SHAPE_SEARCH_BROWSE = {
-  data: {
-    __array: {
-      id: ["string", "number"],
-      title: { __opt: ["string", "object"], __nullable: true }
-    }
-  },
-  next_cursor: { __opt: "string", __nullable: true },
-  has_more: { __opt: "boolean", __nullable: true }
-};
 var SHAPE_SVELTEKIT_DATA = {
   type: "string"
 };
@@ -1139,26 +1136,7 @@ async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor = "", s
       if (!pageErr) pageErr = browserErr;
     }
   }
-  if (pageErr instanceof MiruroError && pageErr.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) throw pageErr;
-  try {
-    const apiParams = new URLSearchParams();
-    if (query) apiParams.set("q", query);
-    apiParams.set("limit", String(Math.min(40, Math.max(1, Number(limit) || 20))));
-    apiParams.set("type", type || "ANIME");
-    if (cursor) apiParams.set("cursor", String(cursor));
-    const data = await httpGetJson(`/api/search/browse?${apiParams.toString()}`, {
-      op: ctx.op || "search",
-      corrId: ctx.corrId,
-      shape: SHAPE_SEARCH_BROWSE
-    });
-    const items = Array.isArray(data?.data) ? data.data.map((x) => normalizeAnimeItem(x)).filter(Boolean) : [];
-    return {
-      items,
-      next: data?.has_more && data?.next_cursor ? String(data.next_cursor) : null
-    };
-  } catch (apiErr) {
-    throw pageErr || apiErr;
-  }
+  throw pageErr || new MiruroError("unavailable", ERROR_KIND.NETWORK, "search unavailable");
 }
 function buildSvelteKitRedirectPath(loc, prevPath) {
   let targetPath = String(loc || "").trim();
@@ -1204,6 +1182,7 @@ async function fetchSvelteKitPage(path, ctx = {}, maxRedirects = 3, seenPaths = 
   const raw = await httpGetJson(path, {
     op: ctx.op || "sveltekit",
     corrId: ctx.corrId,
+    ...ctx.deadline ? { deadline: ctx.deadline } : {},
     shape: ctx.strict ? SHAPE_WATCH_ENVELOPE : SHAPE_SVELTEKIT_DATA,
     sveltekit: true
   });
@@ -1321,8 +1300,12 @@ async function fetchSchedule(ctx = {}, { week = 0 } = {}) {
       if (items.length >= 60) break;
     }
   } else {
+    logger.warn(ctx.op || "schedule", ctx.corrId || "-", "schedule_without_entries", {
+      keys: Object.keys(data).slice(0, 12).join(",")
+    });
     items = extractAnimeListFromNodes(data, 36);
   }
+  logger.info(ctx.op || "schedule", ctx.corrId || "-", "schedule_items", { items: items.length, airing: airing.length });
   const result = { items, airing };
   if (items.length > 0) writeCache(cacheKey, result);
   return result;
@@ -2529,6 +2512,17 @@ function stripScreenOnly(item) {
   const { airing: _airing, ...rest } = item;
   return rest;
 }
+function buildLogText() {
+  const lines = logger.getRecent(60).map((e) => {
+    const meta2 = e && e.meta ? Object.keys(e.meta).map((k) => `${k}=${e.meta[k]}`).join(" ") : "";
+    const t = new Date(Number(e?.ts) || 0).toISOString().slice(11, 19);
+    return `${t} ${e?.level || ""} ${e?.op || ""} ${e?.message || ""}${meta2 ? ` | ${meta2}` : ""}`;
+  });
+  const body = lines.join(" ¦ ");
+  const tail = body.length > 6e3 ? body.slice(body.length - 6e3) : body;
+  return `Miruro plugin log ${(/* @__PURE__ */ new Date()).toISOString()}
+${tail || "(vacío)"}`;
+}
 function buildHomeBody(state, device) {
   const category = state.category || "trending";
   const items = Array.isArray(state.items?.[category]) ? state.items[category] : [];
@@ -2774,6 +2768,14 @@ function buildSettingsBody(state) {
               canRequestFocus: true,
               text: `Eventos registrados: ${summary.total} · Errores: ${summary.errors} · Avisos: ${summary.warns}`,
               textEn: `Recorded events: ${summary.total} · Errors: ${summary.errors} · Warnings: ${summary.warns}`
+            },
+            {
+              type: "TextButton",
+              key: "copyLogBtn",
+              icon: "copy",
+              labelText: "Copiar registro",
+              labelTextEn: "Copy log",
+              onPressed: { go: { copy: { text: buildLogText(), label: "Registro Miruro" } } }
             },
             ...state.lastDiagnostic ? [
               {
@@ -3287,8 +3289,9 @@ var screenEvent = withScreenMiddleware(
       } catch (err) {
         const kind = err instanceof MiruroError ? err.kind : ERROR_KIND.INTERNAL;
         const kinoCode = err instanceof MiruroError ? err.kinoCode : "unavailable";
-        if (kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) {
-          markSessionExpired(false);
+        logger.warn("screenEvent", ctx.corrId || "-", "screen_search_handoff", { kind: String(kind) });
+        markSessionExpired(false);
+        if (q) {
           return {
             go: { search: { q } },
             state: {
@@ -3300,7 +3303,7 @@ var screenEvent = withScreenMiddleware(
               searchErrorMessage: null,
               searchResults: []
             },
-            toast: isEnglish() ? "Opening Kino search for Miruro (it passes Cloudflare)." : "Abriendo la búsqueda de Kino para Miruro (pasa Cloudflare)."
+            toast: isEnglish() ? "Opening Kino search for Miruro." : "Abriendo la búsqueda de Kino para Miruro."
           };
         }
         return {

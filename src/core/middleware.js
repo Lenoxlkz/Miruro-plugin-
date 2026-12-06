@@ -54,7 +54,8 @@ export function withScreenMiddleware(opName, handler, fallbackBuilder) {
     await null;
     const corrId = nextCorrelationId(opName);
     const t0 = Date.now();
-    const ctx = { op: opName, corrId, startedAt: t0 };
+    // Kino gives a screen call 20 s; keep 3 s to answer with an error card instead of being cut off.
+    const ctx = { op: opName, corrId, startedAt: t0, deadline: t0 + 17000 };
 
     logger.info(opName, corrId, "start", {
       route: payload?.route?.name || "main",

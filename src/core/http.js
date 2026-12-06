@@ -209,8 +209,11 @@ export async function httpGetJson(path, options = {}) {
   const corrId = options.corrId || "http";
   const op = options.op || "http";
   const shape = options.shape || null;
-  const timeoutMs = Math.max(2000, Math.min(25000, options.timeoutMs || 12000));
+  const baseTimeoutMs = Math.max(2000, Math.min(25000, options.timeoutMs || 12000));
   const maxAttempts = options.retries === 0 ? 1 : Math.min(4, Math.max(1, options.maxAttempts || 3));
+  // A screen event has 20 s in all; past it Kino drops the answer silently (the tab moves, the content does
+  // not). `deadline` keeps every attempt inside the caller's budget so it can still answer with an error.
+  const deadline = Number(options.deadline) > 0 ? Number(options.deadline) : 0;
 
   const url = path.startsWith("https://") ? path : `${BASE_URL}${path.startsWith("/") ? "" : "/"}${path}`;
   const pathOnly = (() => {
@@ -224,6 +227,13 @@ export async function httpGetJson(path, options = {}) {
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const t0 = Date.now();
+    const left = deadline ? deadline - t0 : Infinity;
+    if (left < 2500) {
+      lastErr =
+        lastErr || new MiruroError("unavailable", ERROR_KIND.TIMEOUT, `No time left for ${pathOnly}`);
+      break;
+    }
+    const timeoutMs = Math.max(2000, Math.min(baseTimeoutMs, left - 1000));
     const headers = stripOriginHeaders({ ...getAuthHeaders(url), ...(options.headers || {}) });
     let resp;
     try {

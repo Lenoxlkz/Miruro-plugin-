@@ -529,27 +529,9 @@ export async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor 
     }
   }
 
-  if (pageErr instanceof MiruroError && pageErr.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) throw pageErr;
-
-  try {
-    const apiParams = new URLSearchParams();
-    if (query) apiParams.set("q", query);
-    apiParams.set("limit", String(Math.min(40, Math.max(1, Number(limit) || 20))));
-    apiParams.set("type", type || "ANIME");
-    if (cursor) apiParams.set("cursor", String(cursor));
-    const data = await httpGetJson(`/api/search/browse?${apiParams.toString()}`, {
-      op: ctx.op || "search",
-      corrId: ctx.corrId,
-      shape: SHAPE_SEARCH_BROWSE,
-    });
-    const items = Array.isArray(data?.data) ? data.data.map((x) => normalizeAnimeItem(x)).filter(Boolean) : [];
-    return {
-      items,
-      next: data?.has_more && data?.next_cursor ? String(data.next_cursor) : null,
-    };
-  } catch (apiErr) {
-    throw pageErr || apiErr;
-  }
+  // /api/search/browse is behind a Cloudflare firewall rule (403 for every app request), so it is no
+  // longer tried: it only left a false "verify your session" banner behind.
+  throw pageErr || new MiruroError("unavailable", ERROR_KIND.NETWORK, "search unavailable");
 }
 
 function buildSvelteKitRedirectPath(loc, prevPath) {
@@ -601,6 +583,7 @@ export async function fetchSvelteKitPage(path, ctx = {}, maxRedirects = 3, seenP
   const raw = await httpGetJson(path, {
     op: ctx.op || "sveltekit",
     corrId: ctx.corrId,
+    ...(ctx.deadline ? { deadline: ctx.deadline } : {}),
     shape: ctx.strict ? SHAPE_WATCH_ENVELOPE : SHAPE_SVELTEKIT_DATA,
     sveltekit: true,
   });
@@ -747,8 +730,12 @@ export async function fetchSchedule(ctx = {}, { week = 0 } = {}) {
       if (items.length >= 60) break;
     }
   } else {
+    logger.warn(ctx.op || "schedule", ctx.corrId || "-", "schedule_without_entries", {
+      keys: Object.keys(data).slice(0, 12).join(","),
+    });
     items = extractAnimeListFromNodes(data, 36);
   }
+  logger.info(ctx.op || "schedule", ctx.corrId || "-", "schedule_items", { items: items.length, airing: airing.length });
 
   const result = { items, airing };
   if (items.length > 0) writeCache(cacheKey, result);

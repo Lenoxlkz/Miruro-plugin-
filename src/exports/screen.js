@@ -3,7 +3,7 @@
 // wrapped in centralized exception & logging middleware.
 
 import { withScreenMiddleware } from "../core/middleware.js";
-import { isEnglish, logger, readPersistedIssues } from "../core/logger.js";
+import { isEnglish, logger, readPersistedIssues, persistIssue } from "../core/logger.js";
 import { ERROR_KIND, MiruroError, buildUserMessage } from "../core/errors.js";
 import {
   getCombinedCookie,
@@ -240,17 +240,27 @@ function stripScreenOnly(item) {
   return rest;
 }
 
-function buildLogText() {
-  // Kino copies at most 500 characters and 6 lines: the newest problems first, one line, " ¦ " between them.
+function buildLogPages() {
+  // Kino copies at most 500 characters and 6 lines per go.copy, so the log is split into pages,
+  // newest first, one line each, " ¦ " between entries.
   const issues = readPersistedIssues().slice().reverse();
-  const head = `Miruro ${new Date().toISOString().slice(0, 16)}`;
-  let body = "";
-  for (const line of issues) {
-    const next = body ? `${body} ¦ ${line}` : line;
-    if (head.length + 1 + next.length > 490) break;
-    body = next;
+  const stamp = new Date().toISOString().slice(0, 16);
+  const pages = [];
+  let i = 0;
+  while (i < issues.length && pages.length < 4) {
+    const head = `Miruro ${stamp} p${pages.length + 1}`;
+    let body = "";
+    while (i < issues.length) {
+      const line = String(issues[i]).slice(0, 300);
+      const next = body ? `${body} ¦ ${line}` : line;
+      if (head.length + 1 + next.length > 490) break;
+      body = next;
+      i++;
+    }
+    if (!body) break;
+    pages.push(`${head}\n${body}`);
   }
-  return `${head}\n${body || "sin errores registrados"}`;
+  return pages.length ? pages : [`Miruro ${stamp}\nsin eventos registrados`];
 }
 
 function buildHomeBody(state, device) {
@@ -532,14 +542,14 @@ function buildSettingsBody(state) {
                 text: line,
                 textEn: line,
               })),
-            {
+            ...buildLogPages().map((text, i, all) => ({
               type: "TextButton",
-              key: "copyLogBtn",
+              key: i === 0 ? "copyLogBtn" : `copyLogBtn${i + 1}`,
               icon: "copy",
-              labelText: "Copiar registro",
-              labelTextEn: "Copy log",
-              onPressed: { go: { copy: { text: buildLogText(), label: "Registro Miruro" } } },
-            },
+              labelText: all.length > 1 ? `Copiar registro ${i + 1}/${all.length}` : "Copiar registro",
+              labelTextEn: all.length > 1 ? `Copy log ${i + 1}/${all.length}` : "Copy log",
+              onPressed: { go: { copy: { text, label: "Registro Miruro" } } },
+            })),
             ...(state.lastDiagnostic
               ? [
                   {
@@ -914,7 +924,7 @@ async function loadDetailFromArgs(args, ctx) {
   };
 }
 
-export const screenEvent = withScreenMiddleware(
+const screenEventRaw = withScreenMiddleware(
   "screenEvent",
   async (ctx, payload = {}) => {
     await null;
@@ -1288,3 +1298,74 @@ export const screenEvent = withScreenMiddleware(
     };
   },
 );
+
+// Kino keeps at most 64 KB of screen state (contract.json manifest.screen.limits.maxStateBytes) and silently
+// drops an event result that would go over it: the screen then never redraws. Keep each list small.
+const STATE_BUDGET = 56000;
+
+function slimItem(item, keepDetail) {
+  if (!item || typeof item !== "object") return item;
+  const out = {};
+  for (const k of ["id", "ref", "kind", "title", "poster", "year", "rating", "badges", "subtitle", "ids", "airing"]) {
+    if (item[k] !== undefined && item[k] !== null) out[k] = item[k];
+  }
+  if (typeof out.title === "string") out.title = out.title.slice(0, 120);
+  if (keepDetail) {
+    if (item.backdrop) out.backdrop = item.backdrop;
+    if (item.overview) out.overview = String(item.overview).slice(0, 180);
+    if (Array.isArray(item.genres)) out.genres = item.genres.slice(0, 3);
+  }
+  return out;
+}
+
+function slimList(list, keepFirstDetail) {
+  if (!Array.isArray(list)) return list;
+  return list.slice(0, 30).map((it, i) => slimItem(it, keepFirstDetail && i === 0));
+}
+
+function stateBytes(st) {
+  try {
+    return JSON.stringify(st).length;
+  } catch {
+    return 0;
+  }
+}
+
+export function fitScreenState(res, prevState = {}) {
+  if (!res || typeof res !== "object" || !res.state || typeof res.state !== "object") return res;
+  const st = { ...res.state };
+  const merged = () => ({ ...(prevState || {}), ...st });
+  const base = merged();
+  const current = base.category || "trending";
+  const lists = base.items && typeof base.items === "object" ? base.items : null;
+  if (lists) {
+    const items = {};
+    for (const [k, v] of Object.entries(lists)) items[k] = slimList(v, true);
+    st.items = items;
+  }
+  if (Array.isArray(base.searchResults)) st.searchResults = slimList(base.searchResults, false);
+  if (stateBytes(merged()) > STATE_BUDGET && st.items) {
+    const keep = {};
+    if (st.items[current]) keep[current] = st.items[current];
+    st.items = keep;
+  }
+  if (stateBytes(merged()) > STATE_BUDGET && base.detail && Array.isArray(base.detail.episodes)) {
+    st.detail = { ...base.detail, episodes: base.detail.episodes.slice(0, 200) };
+  }
+  if (stateBytes(merged()) > STATE_BUDGET && Array.isArray(st.searchResults)) {
+    st.searchResults = st.searchResults.slice(0, 12);
+  }
+  return { ...res, state: st };
+}
+
+export async function screenEvent(payload = {}) {
+  const res = await screenEventRaw(payload);
+  const fitted = fitScreenState(res, payload?.state);
+  try {
+    const kb = Math.round(stateBytes({ ...(payload?.state || {}), ...(fitted?.state || {}) }) / 1024);
+    persistIssue("INFO", "fit", "", { ev: String(payload?.name || "?").slice(0, 16), kb });
+  } catch {
+    // ignore
+  }
+  return fitted;
+}

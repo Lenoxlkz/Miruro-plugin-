@@ -1,7 +1,7 @@
 {
   "id": "miruro-anime",
   "name": "Miruro Anime",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "apiVersion": 6,
   "entry": "plugin.js",
   "description": "Catálogo de anime de Miruro con búsqueda, tendencias, estrenos, episodios y reproducción en subtitulado o doblaje.",

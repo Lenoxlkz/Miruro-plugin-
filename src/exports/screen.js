@@ -3,7 +3,7 @@
 // wrapped in centralized exception & logging middleware.
 
 import { withScreenMiddleware } from "../core/middleware.js";
-import { isEnglish, logger } from "../core/logger.js";
+import { isEnglish, logger, readPersistedIssues } from "../core/logger.js";
 import { ERROR_KIND, MiruroError, buildUserMessage } from "../core/errors.js";
 import {
   getCombinedCookie,
@@ -237,17 +237,16 @@ function stripScreenOnly(item) {
 }
 
 function buildLogText() {
-  const lines = logger
-    .getRecent(60)
-    .map((e) => {
-      const meta = e && e.meta ? Object.keys(e.meta).map((k) => `${k}=${e.meta[k]}`).join(" ") : "";
-      const t = new Date(Number(e?.ts) || 0).toISOString().slice(11, 19);
-      return `${t} ${e?.level || ""} ${e?.op || ""} ${e?.message || ""}${meta ? ` | ${meta}` : ""}`;
-    });
-  // Kino copies at most 6 lines: one header line, then every event on one line separated by " ¦ ".
-  const body = lines.join(" ¦ ");
-  const tail = body.length > 6000 ? body.slice(body.length - 6000) : body;
-  return `Miruro plugin log ${new Date().toISOString()}\n${tail || "(vacío)"}`;
+  // Kino copies at most 500 characters and 6 lines: the newest problems first, one line, " ¦ " between them.
+  const issues = readPersistedIssues().slice().reverse();
+  const head = `Miruro ${new Date().toISOString().slice(0, 16)}`;
+  let body = "";
+  for (const line of issues) {
+    const next = body ? `${body} ¦ ${line}` : line;
+    if (head.length + 1 + next.length > 490) break;
+    body = next;
+  }
+  return `${head}\n${body || "sin errores registrados"}`;
 }
 
 function buildHomeBody(state, device) {
@@ -518,6 +517,17 @@ function buildSettingsBody(state) {
               text: `Eventos registrados: ${summary.total} · Errores: ${summary.errors} · Avisos: ${summary.warns}`,
               textEn: `Recorded events: ${summary.total} · Errors: ${summary.errors} · Warnings: ${summary.warns}`,
             },
+            ...readPersistedIssues()
+              .slice(-6)
+              .reverse()
+              .map((line, i) => ({
+                type: "Text",
+                key: `diag_${i}`,
+                style: "caption",
+                color: "muted",
+                text: line,
+                textEn: line,
+              })),
             {
               type: "TextButton",
               key: "copyLogBtn",

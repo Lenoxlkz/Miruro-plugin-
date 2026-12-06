@@ -612,4 +612,11 @@ test("screen search hands any failure to Kino's search, and settings offer a cop
   const json = JSON.stringify(checked.tree);
   assert.ok(json.includes("copyLogBtn"));
   assert.ok(json.includes("screen_search_handoff"), "log text carries the handoff");
+  for (let i = 0; i < 30; i++) await plugin.screenEvent({ name: "runSearch", value: "jujutsu kaisen " + i, state: { tab: "search" }, route: { name: "main" } });
+  const tree2 = await plugin.screen({ route: { name: "main", params: {} }, state: { tab: "settings" }, device: "phone", lang: "es" });
+  const btn = JSON.stringify(tree2).match(/"copyLogBtn"[^]*?"text":"((?:[^"\\]|\\.)*)"/);
+  const copied = JSON.parse(`"${btn[1]}"`);
+  assert.ok(copied.length <= 500 && copied.split("\n").length <= 6, `copy fits Kino: ${copied.length}`);
+  const checked2 = checkScreenTree(tree2, "es", undefined, { allowSeries: true, settings: manifest.settings, apiVersion: 20 });
+  assert.equal(checked2.dropped.length, 0, JSON.stringify(checked2.dropped));
 });

@@ -1040,11 +1040,75 @@ function extractAnimeListFromNodes(mergedOrNodes, limit = 40) {
   walk(mergedOrNodes, 0);
   return out;
 }
+var BROWSER_PAGE_OPS = /* @__PURE__ */ new Set(["search", "home", "browse", "episodes", "section"]);
+function decodeHtmlEntities(text) {
+  return String(text || "").replace(/&amp;/g, "&").replace(/&quot;/g, '"').replace(/&#39;|&#x27;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&#(\d+);/g, (_m, n) => {
+    const c = Number(n);
+    return c > 0 && c < 1114112 ? String.fromCodePoint(c) : "";
+  });
+}
+function parseBrowseCardsFromHtml(html, limit = 40) {
+  const out = [];
+  const seen = /* @__PURE__ */ new Set();
+  const text = String(html || "");
+  const re = /<a\b[^>]*href="(?:https:\/\/(?:www\.)?miruro\.cx)?\/(?:info|watch)\/([A-Za-z0-9_-]{6,64})\/([a-z0-9-]{1,200})[^"]*"[^>]*>/g;
+  let m;
+  while ((m = re.exec(text)) && out.length < limit) {
+    const [, id, slug] = m;
+    if (seen.has(id)) continue;
+    const rest = text.slice(re.lastIndex, re.lastIndex + 6e3);
+    const end = rest.indexOf("</a>");
+    const inner = end >= 0 ? rest.slice(0, end) : rest;
+    const img = /<img\b[^>]*>/.exec(inner);
+    if (!img) continue;
+    const src = /\ssrc="([^"]+)"/.exec(img[0]);
+    const alt = /\salt="([^"]*)"/.exec(img[0]);
+    const title = decodeHtmlEntities(alt ? alt[1] : "").trim();
+    if (!title) continue;
+    seen.add(id);
+    const item = normalizeAnimeItem({
+      id,
+      slug,
+      title,
+      poster: src ? decodeHtmlEntities(src[1]) : ""
+    });
+    if (item) {
+      delete item.badges;
+      out.push(item);
+    }
+  }
+  return out;
+}
+function canUseBrowserPage(ctx = {}) {
+  return typeof kino !== "undefined" && kino.browser && typeof kino.browser.page === "function" && BROWSER_PAGE_OPS.has(String(ctx.op || ""));
+}
+async function searchViaBrowserPage(query, ctx = {}) {
+  const params = new URLSearchParams();
+  if (query) params.set("query", query);
+  const url = `${BASE_URL}/search${params.toString() ? `?${params.toString()}` : ""}`;
+  try {
+    const page = await kino.browser.page(url, {
+      timeoutMs: 12e3,
+      waitFor: 'href="/info/[A-Za-z0-9_-]{6,64}/'
+    });
+    const items = parseBrowseCardsFromHtml(page?.html || "", 40);
+    logger.info(ctx.op || "search", ctx.corrId || "-", "browser_page_search", { count: items.length });
+    return { items, next: null };
+  } catch (err) {
+    const code = String(err?.code || "unavailable");
+    logger.warn(ctx.op || "search", ctx.corrId || "-", "browser_page_failed", { code });
+    throw new MiruroError(
+      code === "blocked" ? "auth_required" : "unavailable",
+      code === "blocked" ? ERROR_KIND.CLOUDFLARE_CHALLENGE : ERROR_KIND.NETWORK,
+      `browser page search: ${code}`
+    );
+  }
+}
 async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor = "", sort = "" } = {}, ctx = {}) {
   await null;
   const query = String(q || "").trim().slice(0, 200);
   const params = new URLSearchParams();
-  if (query) params.set("q", query);
+  if (query) params.set("query", query);
   if (cursor) params.set("cursor", String(cursor));
   if (sort) params.set("sort", String(sort));
   params.set("x-sveltekit-invalidated", "01");
@@ -1061,10 +1125,21 @@ async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor = "", s
     }
     pageErr = new MiruroError("unavailable", ERROR_KIND.VALIDATION_ERROR, "search page without items");
   } catch (err) {
-    if (err instanceof MiruroError && err.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) throw err;
     pageErr = err;
     logger.warn(ctx.op || "search", ctx.corrId || "-", "search_page_failed", { code: String(err?.kind || err?.code || "error") });
   }
+  if (!cursor && canUseBrowserPage(ctx)) {
+    try {
+      const res = await searchViaBrowserPage(query, ctx);
+      if (res.items.length > 0 || query) {
+        markSessionExpired(false);
+        return res;
+      }
+    } catch (browserErr) {
+      if (!pageErr) pageErr = browserErr;
+    }
+  }
+  if (pageErr instanceof MiruroError && pageErr.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) throw pageErr;
   try {
     const apiParams = new URLSearchParams();
     if (query) apiParams.set("q", query);
@@ -1222,6 +1297,7 @@ async function fetchSchedule(ctx = {}, { week = 0 } = {}) {
   const decoded = await fetchSvelteKitPage(`/schedule/__data.json?${params.toString()}`, ctx);
   const data = decoded.merged || {};
   let items = [];
+  const airing = [];
   if (Array.isArray(data.entries)) {
     const now = Number(data.now) > 0 ? Number(data.now) : Math.floor(Date.now() / 1e3);
     const entries = data.entries.filter((e) => e && e.media && Number(e.airingAt) > 0).map((e) => ({ ...e, airingAt: Number(e.airingAt) })).sort((a, b) => a.airingAt - b.airingAt);
@@ -1241,12 +1317,13 @@ async function fetchSchedule(ctx = {}, { week = 0 } = {}) {
       if (!it) continue;
       it.badges = [ep ? `${ep} · ${track}` : track, relativeAiring(e.airingAt, now)].map((b) => b.slice(0, 20));
       items.push(it);
+      airing.push({ ref: it.ref, at: e.airingAt * 1e3, episode: Number(e.episode) || 0, track });
       if (items.length >= 60) break;
     }
   } else {
     items = extractAnimeListFromNodes(data, 36);
   }
-  const result = { items };
+  const result = { items, airing };
   if (items.length > 0) writeCache(cacheKey, result);
   return result;
 }
@@ -2392,6 +2469,66 @@ function buildSkeletonGrid() {
     ]
   };
 }
+var WEEKDAYS_ES = ["Domingo", "Lunes", "Martes", "Miércoles", "Jueves", "Viernes", "Sábado"];
+var WEEKDAYS_EN = ["Sunday", "Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday"];
+function dayKey(ms) {
+  const d = new Date(ms);
+  return `${d.getFullYear()}-${d.getMonth()}-${d.getDate()}`;
+}
+function dayLabel(ms, nowMs) {
+  const d = new Date(ms);
+  const today = new Date(nowMs);
+  const startToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+  const startDay = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  const diff = Math.round((startDay - startToday) / 864e5);
+  const date = `${d.getDate()}/${d.getMonth() + 1}`;
+  if (diff === 0) return { es: `Hoy · ${date}`, en: `Today · ${date}` };
+  if (diff === 1) return { es: `Mañana · ${date}`, en: `Tomorrow · ${date}` };
+  if (diff === -1) return { es: `Ayer · ${date}`, en: `Yesterday · ${date}` };
+  return { es: `${WEEKDAYS_ES[d.getDay()]} · ${date}`, en: `${WEEKDAYS_EN[d.getDay()]} · ${date}` };
+}
+function buildScheduleList(items, nowMs = Date.now()) {
+  const nodes = [];
+  let lastDay = "";
+  let i = 0;
+  for (const it of items.slice(0, 60)) {
+    const a = it.airing;
+    if (!a || !(a.at > 0)) continue;
+    const key = dayKey(a.at);
+    if (key !== lastDay) {
+      lastDay = key;
+      const label = dayLabel(a.at, nowMs);
+      nodes.push({ type: "Text", key: `day_${key}`, text: label.es, textEn: label.en, style: "h4", bold: true });
+    }
+    const ep = a.episode > 0 ? `Episodio ${a.episode}` : "Nuevo episodio";
+    const epEn = a.episode > 0 ? `Episode ${a.episode}` : "New episode";
+    const poster = it.poster;
+    nodes.push({
+      type: "ListTile",
+      key: `air_${i++}_${it.id}`,
+      title: it.title,
+      subtitle: `${ep} · ${a.track || "SUB"}`,
+      subtitleEn: `${epEn} · ${a.track || "SUB"}`,
+      ...poster ? {
+        leading: {
+          type: "Image",
+          url: poster,
+          aspect: "2:3",
+          alt: it.title,
+          ...it.headers ? { headers: it.headers } : {}
+        }
+      } : {},
+      trailing: { type: "Text", time: a.at, timeFormat: "clock", style: "label", bold: true },
+      onTap: { event: "openDetail", arg: it.ref }
+    });
+  }
+  return nodes;
+}
+function stripScreenOnly(item) {
+  if (!item || !item.airing) return item;
+  const { airing: _airing, ...rest } = item;
+  return rest;
+}
 function buildHomeBody(state, device) {
   const category = state.category || "trending";
   const items = Array.isArray(state.items?.[category]) ? state.items[category] : [];
@@ -2433,6 +2570,8 @@ function buildHomeBody(state, device) {
       onPressed: "retry",
       autofocus: true
     });
+  } else if (category === "schedule" && items.some((it) => it && it.airing)) {
+    children.push(...buildScheduleList(items));
   } else {
     const featured = items[0];
     if (featured) {
@@ -2465,7 +2604,7 @@ function buildHomeBody(state, device) {
       type: "titleGrid",
       key: `grid_${category}`,
       columns: { compact: 2, medium: 4, expanded: 5 },
-      items: items.slice(0, 30).map(withScreenOpenArgs)
+      items: items.slice(0, 30).map(stripScreenOnly).map(withScreenOpenArgs)
     });
   }
   return {
@@ -2950,7 +3089,8 @@ async function loadCategoryData(category, ctx) {
   }
   if (category === "schedule") {
     const res2 = await fetchSchedule(ctx);
-    return res2.items;
+    const byRef = new Map((Array.isArray(res2.airing) ? res2.airing : []).map((a) => [a.ref, a]));
+    return res2.items.map((it) => byRef.has(it.ref) ? { ...it, airing: byRef.get(it.ref) } : it);
   }
   const res = await fetchTrending({}, ctx);
   return res.items;
@@ -3147,12 +3287,27 @@ var screenEvent = withScreenMiddleware(
       } catch (err) {
         const kind = err instanceof MiruroError ? err.kind : ERROR_KIND.INTERNAL;
         const kinoCode = err instanceof MiruroError ? err.kinoCode : "unavailable";
+        if (kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) {
+          markSessionExpired(false);
+          return {
+            go: { search: { q } },
+            state: {
+              tab: "search",
+              searchQuery: q,
+              searching: false,
+              cfExpired: false,
+              searchErrorKind: null,
+              searchErrorMessage: null,
+              searchResults: []
+            },
+            toast: isEnglish() ? "Opening Kino search for Miruro (it passes Cloudflare)." : "Abriendo la búsqueda de Kino para Miruro (pasa Cloudflare)."
+          };
+        }
         return {
           state: {
             tab: "search",
             searchQuery: q,
             searching: false,
-            ...kind === ERROR_KIND.CLOUDFLARE_CHALLENGE ? { cfExpired: true } : {},
             searchErrorKind: kind,
             searchErrorMessage: buildUserMessage(kind, kinoCode)
           }
@@ -3204,6 +3359,33 @@ var screenEvent = withScreenMiddleware(
             state: { detail, cfExpired: false },
             toast: isEnglish() ? "Session saved. Title updated." : "Sesión guardada. Ficha actualizada."
           };
+        }
+      }
+      if (state.tab === "search" && state.searchQuery) {
+        const q = String(state.searchQuery).slice(0, 200);
+        try {
+          const res = await searchBrowse({ q, limit: 24, type: "ANIME" }, ctx);
+          return {
+            ...clearManualConfig,
+            state: {
+              cfExpired: false,
+              searchErrorKind: null,
+              searchErrorMessage: null,
+              searchResults: res.items
+            },
+            toast: isEnglish() ? "Session saved. Search updated." : "Sesión guardada. Búsqueda actualizada."
+          };
+        } catch (err) {
+          if (err instanceof MiruroError && err.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) {
+            markSessionExpired(false);
+            return {
+              ...clearManualConfig,
+              go: { search: { q } },
+              state: { cfExpired: false, searchErrorKind: null, searchErrorMessage: null },
+              toast: isEnglish() ? "Miruro still blocks in-app search. Opening Kino search." : "Miruro sigue bloqueando la búsqueda aquí. Abriendo la búsqueda de Kino."
+            };
+          }
+          throw err;
         }
       }
       const category = state.category || "trending";

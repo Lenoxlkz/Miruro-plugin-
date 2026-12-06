@@ -1,7 +1,7 @@
 // Miruro API client built on httpGetJson + SvelteKit devalue decoder.
 // Uses tolerant validation on catalog/list endpoints and strict validation on player/watch routes.
 
-import { httpGetJson, BASE_URL, getImageHeaders } from "../core/http.js";
+import { httpGetJson, BASE_URL, getImageHeaders, markSessionExpired } from "../core/http.js";
 import { MiruroError, ERROR_KIND } from "../core/errors.js";
 import { logger, isEnglish } from "../core/logger.js";
 import { decodeSvelteKitData } from "./sveltekit.js";
@@ -399,11 +399,102 @@ export function extractAnimeListFromNodes(mergedOrNodes, limit = 40) {
  * { mode, items: [anime], nextCursor, hasMore, limit, filters }. The JSON API /api/search/browse sits behind a
  * stricter Cloudflare rule, so it is only the fallback.
  */
+const BROWSER_PAGE_OPS = new Set(["search", "home", "browse", "episodes", "section"]);
+
+function decodeHtmlEntities(text) {
+  return String(text || "")
+    .replace(/&amp;/g, "&")
+    .replace(/&quot;/g, '"')
+    .replace(/&#39;|&#x27;/g, "'")
+    .replace(/&lt;/g, "<")
+    .replace(/&gt;/g, ">")
+    .replace(/&#(\d+);/g, (_m, n) => {
+      const c = Number(n);
+      return c > 0 && c < 0x110000 ? String.fromCodePoint(c) : "";
+    });
+}
+
+/**
+ * Reads the result cards of a rendered Miruro browse/search page:
+ * `<a href="/info/{id}/{slug}"> ... <img src="cover" alt="Title"> ...`.
+ */
+export function parseBrowseCardsFromHtml(html, limit = 40) {
+  const out = [];
+  const seen = new Set();
+  const text = String(html || "");
+  const re = /<a\b[^>]*href="(?:https:\/\/(?:www\.)?miruro\.cx)?\/(?:info|watch)\/([A-Za-z0-9_-]{6,64})\/([a-z0-9-]{1,200})[^"]*"[^>]*>/g;
+  let m;
+  while ((m = re.exec(text)) && out.length < limit) {
+    const [, id, slug] = m;
+    if (seen.has(id)) continue;
+    // The card's cover comes right after its link; stop at the card's end.
+    const rest = text.slice(re.lastIndex, re.lastIndex + 6000);
+    const end = rest.indexOf("</a>");
+    const inner = end >= 0 ? rest.slice(0, end) : rest;
+    const img = /<img\b[^>]*>/.exec(inner);
+    if (!img) continue;
+    const src = /\ssrc="([^"]+)"/.exec(img[0]);
+    const alt = /\salt="([^"]*)"/.exec(img[0]);
+    const title = decodeHtmlEntities(alt ? alt[1] : "").trim();
+    if (!title) continue;
+    seen.add(id);
+    const item = normalizeAnimeItem({
+      id,
+      slug,
+      title,
+      poster: src ? decodeHtmlEntities(src[1]) : "",
+    });
+    if (item) {
+      delete item.badges;
+      out.push(item);
+    }
+  }
+  return out;
+}
+
+/**
+ * Cloudflare blocks Miruro's search data for plain HTTP clients. Kino's hidden WebView
+ * (`kino.browser.page`, manifest `"browser": "pages"`) passes the browser check like a
+ * real browser, so it can read the rendered search page. Only allowed from catalog exports.
+ */
+export function canUseBrowserPage(ctx = {}) {
+  return (
+    typeof kino !== "undefined" &&
+    kino.browser &&
+    typeof kino.browser.page === "function" &&
+    BROWSER_PAGE_OPS.has(String(ctx.op || ""))
+  );
+}
+
+export async function searchViaBrowserPage(query, ctx = {}) {
+  const params = new URLSearchParams();
+  if (query) params.set("query", query);
+  const url = `${BASE_URL}/search${params.toString() ? `?${params.toString()}` : ""}`;
+  try {
+    const page = await kino.browser.page(url, {
+      timeoutMs: 12000,
+      waitFor: 'href="/info/[A-Za-z0-9_-]{6,64}/',
+    });
+    const items = parseBrowseCardsFromHtml(page?.html || "", 40);
+    logger.info(ctx.op || "search", ctx.corrId || "-", "browser_page_search", { count: items.length });
+    return { items, next: null };
+  } catch (err) {
+    const code = String(err?.code || "unavailable");
+    logger.warn(ctx.op || "search", ctx.corrId || "-", "browser_page_failed", { code });
+    throw new MiruroError(
+      code === "blocked" ? "auth_required" : "unavailable",
+      code === "blocked" ? ERROR_KIND.CLOUDFLARE_CHALLENGE : ERROR_KIND.NETWORK,
+      `browser page search: ${code}`,
+    );
+  }
+}
+
 export async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor = "", sort = "" } = {}, ctx = {}) {
   await null;
   const query = String(q || "").trim().slice(0, 200);
   const params = new URLSearchParams();
-  if (query) params.set("q", query);
+  // Miruro's search box writes `?query=` since late 2026; `q` is ignored by the site now.
+  if (query) params.set("query", query);
   if (cursor) params.set("cursor", String(cursor));
   if (sort) params.set("sort", String(sort));
   params.set("x-sveltekit-invalidated", "01");
@@ -421,10 +512,24 @@ export async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor 
     }
     pageErr = new MiruroError("unavailable", ERROR_KIND.VALIDATION_ERROR, "search page without items");
   } catch (err) {
-    if (err instanceof MiruroError && err.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) throw err;
     pageErr = err;
     logger.warn(ctx.op || "search", ctx.corrId || "-", "search_page_failed", { code: String(err?.kind || err?.code || "error") });
   }
+
+  // Hidden browser fallback (passes Cloudflare without saved cookies). First page only.
+  if (!cursor && canUseBrowserPage(ctx)) {
+    try {
+      const res = await searchViaBrowserPage(query, ctx);
+      if (res.items.length > 0 || query) {
+        markSessionExpired(false);
+        return res;
+      }
+    } catch (browserErr) {
+      if (!pageErr) pageErr = browserErr;
+    }
+  }
+
+  if (pageErr instanceof MiruroError && pageErr.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) throw pageErr;
 
   try {
     const apiParams = new URLSearchParams();
@@ -613,6 +718,7 @@ export async function fetchSchedule(ctx = {}, { week = 0 } = {}) {
   const decoded = await fetchSvelteKitPage(`/schedule/__data.json?${params.toString()}`, ctx);
   const data = decoded.merged || {};
   let items = [];
+  const airing = [];
 
   if (Array.isArray(data.entries)) {
     const now = Number(data.now) > 0 ? Number(data.now) : Math.floor(Date.now() / 1000);
@@ -637,13 +743,14 @@ export async function fetchSchedule(ctx = {}, { week = 0 } = {}) {
       if (!it) continue;
       it.badges = [ep ? `${ep} · ${track}` : track, relativeAiring(e.airingAt, now)].map((b) => b.slice(0, 20));
       items.push(it);
+      airing.push({ ref: it.ref, at: e.airingAt * 1000, episode: Number(e.episode) || 0, track });
       if (items.length >= 60) break;
     }
   } else {
     items = extractAnimeListFromNodes(data, 36);
   }
 
-  const result = { items };
+  const result = { items, airing };
   if (items.length > 0) writeCache(cacheKey, result);
   return result;
 }

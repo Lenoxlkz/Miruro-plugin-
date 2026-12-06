@@ -62,7 +62,7 @@
       "key": "sesion",
       "label": "Sesión y acceso",
       "type": "section",
-      "hint": "Si Miruro solicita verificación de seguridad, inicia sesión desde la pantalla del plugin o pega tu cookie cf_clearance."
+      "hint": "Si Miruro pide verificación Cloudflare, usa el navegador integrado y pulsa Listo al cargar la portada."
     },
     {
       "key": "sessionStatus",
@@ -76,15 +76,15 @@
     },
     {
       "key": "cfCookie",
-      "label": "Cookie de sesión (cf_clearance)",
+      "label": "Cookies de sesión (Cloudflare)",
       "type": "password",
-      "hint": "Opcional: pégala si usas TV o un Kino anterior"
+      "hint": "Opcional: pega tus cookies si usas TV o un Kino anterior"
     },
     {
       "key": "userAgent",
-      "label": "User-Agent del navegador",
+      "label": "User-Agent manual (opcional)",
       "type": "text",
-      "hint": "Opcional: el mismo navegador donde obtuviste la cookie"
+      "hint": "Solo si pegaste cookies manuales; la ventana web usa Chrome 140"
     },
     {
       "key": "clearSession",
@@ -123,7 +123,84 @@
       "visualBrowser": true,
       "openFrom": {
         "routes": ["detail"]
-      }
+      },
+      "settings": [
+        {
+          "key": "repro",
+          "label": "Reproducción",
+          "labelEn": "Playback",
+          "type": "section",
+          "hint": "Elige el idioma de audio preferido al abrir un episodio.",
+          "hintEn": "Choose your preferred audio track when opening an episode."
+        },
+        {
+          "key": "audioPref",
+          "label": "Audio preferido",
+          "labelEn": "Preferred audio",
+          "type": "select",
+          "default": "sub",
+          "options": [
+            { "value": "sub", "label": "Subtitulado (SUB)", "labelEn": "Subtitled (SUB)" },
+            { "value": "dub", "label": "Doblado (DUB)", "labelEn": "Dubbed (DUB)" }
+          ]
+        },
+        {
+          "key": "sesion",
+          "label": "Sesión y acceso",
+          "labelEn": "Session and access",
+          "type": "section",
+          "hint": "Si Miruro pide verificación Cloudflare, abre la ventana web y pulsa Listo cuando cargue la portada.",
+          "hintEn": "If Miruro requests Cloudflare verification, open the browser and tap Done once the homepage loads."
+        },
+        {
+          "key": "sessionStatus",
+          "label": "Estado de conexión",
+          "labelEn": "Connection status",
+          "type": "status"
+        },
+        {
+          "key": "verifySession",
+          "label": "Verificar en navegador",
+          "labelEn": "Verify in browser",
+          "type": "action"
+        },
+        {
+          "key": "cfCookie",
+          "label": "Cookies de sesión (Cloudflare)",
+          "labelEn": "Session cookies (Cloudflare)",
+          "type": "password",
+          "hint": "Se guardan automáticamente hasta 1,500 caracteres al completar",
+          "hintEn": "Automatically stores up to 1,500 characters on completion"
+        },
+        {
+          "key": "cfCookie2",
+          "label": "Cookies de sesión (bloque 2)",
+          "labelEn": "Session cookies (part 2)",
+          "type": "password"
+        },
+        {
+          "key": "cfCookie3",
+          "label": "Cookies de sesión (bloque 3)",
+          "labelEn": "Session cookies (part 3)",
+          "type": "password"
+        },
+        {
+          "key": "userAgent",
+          "label": "User-Agent manual (opcional)",
+          "labelEn": "Manual User-Agent (optional)",
+          "type": "text",
+          "hint": "Solo si pegaste cookies manuales; la ventana web usa Chrome 140",
+          "hintEn": "Only for manually pasted cookies; web window uses Chrome 140"
+        },
+        {
+          "key": "clearSession",
+          "label": "Limpiar caché y cookies",
+          "labelEn": "Clear cache and cookies",
+          "type": "action",
+          "confirm": "¿Borrar las cookies guardadas y la caché local?",
+          "confirmEn": "Clear saved cookies and local cache?"
+        }
+      ]
     }
   }
 }

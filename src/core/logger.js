@@ -4,8 +4,8 @@
 const MAX_MSG_CHARS = 280;
 const MAX_RING_ENTRIES = 40;
 
-const SENSITIVE_KEY_RE = /cookie|token|secret|pass|auth|clearance|session|query|q$/i;
-const SENSITIVE_VAL_RE = /(cf_clearance|bearer|cookie|sessionid)=?[^\s;]{6,}/gi;
+const SENSITIVE_KEY_RE = /cookie|token|secret|pass|auth|clearance|session|xsrf|cf_bm|query|q$/i;
+const SENSITIVE_VAL_RE = /(cf_clearance|__cf_bm|XSRF-TOKEN|miruro_session|bearer|cookie|sessionid)=?[^\s;]{4,}/gi;
 
 let seq = 0;
 const ringBuffer = [];

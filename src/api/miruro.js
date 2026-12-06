@@ -1,7 +1,7 @@
 // Miruro API client built on httpGetJson + SvelteKit devalue decoder.
-// Matches endpoints and shapes documented in the Miruro API contract.
+// Uses tolerant validation on catalog/list endpoints and strict validation on player/watch routes.
 
-import { httpGetJson, BASE_URL } from "../core/http.js";
+import { httpGetJson, BASE_URL, getImageHeaders } from "../core/http.js";
 import { MiruroError, ERROR_KIND } from "../core/errors.js";
 import { logger } from "../core/logger.js";
 import { decodeSvelteKitData } from "./sveltekit.js";
@@ -10,29 +10,25 @@ const CACHE_TTL_MS = 5 * 60 * 1000;
 const MAX_CACHE_KEYS = 20;
 const CACHE_INDEX_KEY = "miruro_cache_index";
 
+// Tolerant list validation: keeps search/catalog working even if optional metadata varies or is omitted.
 export const SHAPE_SEARCH_BROWSE = {
   data: {
     __array: {
-      id: "string",
-      title: {
-        romaji: "string",
-        english: { __opt: "string", __nullable: true },
-        native: { __opt: "string", __nullable: true },
-      },
-      format: { __opt: "string", __nullable: true },
-      status: { __opt: "string", __nullable: true },
-      episode_count: { __opt: "number", __nullable: true },
-      season_year: { __opt: "number", __nullable: true },
-      average_score: { __opt: "number", __nullable: true },
-      is_adult: { __opt: "boolean", __nullable: true },
-      cover_url: { __opt: "string", __nullable: true },
+      id: ["string", "number"],
+      title: { __opt: ["string", "object"], __nullable: true },
     },
   },
   next_cursor: { __opt: "string", __nullable: true },
   has_more: { __opt: "boolean", __nullable: true },
 };
 
+// Tolerant SvelteKit envelope for catalog/list/info pages.
 export const SHAPE_SVELTEKIT_DATA = {
+  type: "string",
+};
+
+// Strict validation for player / watch & source-status routes.
+export const SHAPE_WATCH_ENVELOPE = {
   type: "string",
 };
 
@@ -42,7 +38,19 @@ export const SHAPE_SOURCE_STATUS = {
   available: "boolean",
 };
 
-function sanitizeId(raw) {
+export function getPreferredAudio() {
+  try {
+    if (typeof kino !== "undefined" && kino.config) {
+      const pref = String(kino.config.get("audioPref") || "").toLowerCase();
+      if (pref === "dub") return "dub";
+    }
+  } catch {
+    // Ignore config error
+  }
+  return "sub";
+}
+
+export function sanitizeId(raw) {
   const s = String(raw || "")
     .trim()
     .replace(/[^A-Za-z0-9._~-]/g, "_");
@@ -57,6 +65,16 @@ export function slugifyTitle(text) {
     .replace(/[^a-z0-9]+/g, "-")
     .replace(/^-+|-+$/g, "");
   return s || "anime";
+}
+
+export function cleanSlug(rawSlug, fallbackTitle) {
+  if (typeof rawSlug === "string") {
+    const trimmed = rawSlug.trim().toLowerCase().replace(/^\/+|\/+$/g, "");
+    if (/^[a-z0-9][a-z0-9._~-]{0,127}$/.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return slugifyTitle(fallbackTitle);
 }
 
 export function stripHtml(html) {
@@ -83,25 +101,43 @@ export function pickHttpsUrl(url) {
 
 export function encodeItemRef(id, slug) {
   const cleanId = sanitizeId(id);
-  const cleanSlug = slugifyTitle(slug || cleanId);
-  return `${cleanId}::${cleanSlug}`;
+  const safeSlug = cleanSlug(slug, cleanId);
+  return `${cleanId}::${safeSlug}`;
 }
 
 export function encodeEpisodeRef(id, slug, epNumber, audio) {
   const cleanId = sanitizeId(id);
-  const cleanSlug = slugifyTitle(slug || cleanId);
-  const ep = Number(epNumber) || 1;
+  const safeSlug = cleanSlug(slug, cleanId);
+  const ep = Math.max(1, Math.floor(Number(epNumber) || 1));
   const track = audio === "dub" ? "dub" : "sub";
-  return `${cleanId}::${cleanSlug}::${ep}::${track}`;
+  return `${cleanId}::${safeSlug}::${ep}::${track}`;
 }
 
 export function parseRef(ref) {
   const raw = String(ref || "").trim();
   if (!raw) return { id: "", slug: "anime", ep: null, audio: null };
+  if (raw.startsWith("/info/") || raw.startsWith("/watch/")) {
+    const segs = raw.split("?")[0].split("/").filter(Boolean);
+    const id = sanitizeId(segs[1] || "");
+    const slug = cleanSlug(segs[2] || "", id);
+    let ep = null;
+    let audio = null;
+    if (raw.includes("?")) {
+      try {
+        const sp = new URLSearchParams(raw.slice(raw.indexOf("?") + 1));
+        if (sp.get("ep")) ep = Math.max(1, parseInt(sp.get("ep"), 10) || 1);
+        if (sp.get("audio") === "dub") audio = "dub";
+        else if (sp.get("audio") === "sub") audio = "sub";
+      } catch {
+        // Ignore bad query
+      }
+    }
+    return { id: id === "item" ? "" : id, slug, ep, audio };
+  }
   const parts = raw.split("::");
   return {
-    id: sanitizeId(parts[0] || ""),
-    slug: parts[1] ? slugifyTitle(parts[1]) : "anime",
+    id: parts[0] ? sanitizeId(parts[0]) : "",
+    slug: parts[1] ? cleanSlug(parts[1], parts[0]) : "anime",
     ep: parts[2] ? Math.max(1, parseInt(parts[2], 10) || 1) : null,
     audio: parts[3] === "dub" ? "dub" : parts[3] === "sub" ? "sub" : null,
   };
@@ -125,10 +161,18 @@ function extractFirstImdb(arr) {
   return "";
 }
 
+function extractSlugFromUrlField(raw) {
+  const candidate = raw?.url || raw?.href || raw?.path;
+  if (typeof candidate !== "string") return "";
+  const m = candidate.match(/\/(?:info|watch)\/[^/]+\/([^/?#]+)/i);
+  return m ? decodeURIComponent(m[1]) : "";
+}
+
 export function normalizeAnimeItem(raw, extra = {}) {
   if (!raw || typeof raw !== "object") return null;
-  const id = sanitizeId(raw.id || raw.animeId || raw.slug || "");
-  if (!id || id === "item") return null;
+  const rawId = raw.id ?? raw.animeId ?? raw.slug ?? "";
+  const id = sanitizeId(rawId);
+  if (!rawId || !id || id === "item") return null;
 
   const titleObj = raw.title && typeof raw.title === "object" ? raw.title : null;
   const titleStr =
@@ -139,7 +183,7 @@ export function normalizeAnimeItem(raw, extra = {}) {
         : raw.name) || id;
 
   const romaji = titleObj?.romaji || titleStr;
-  const slug = String(raw.slug || slugifyTitle(romaji));
+  const slug = cleanSlug(raw.slug || extractSlugFromUrlField(raw), romaji);
   const format = String(raw.format || "TV").toUpperCase();
   const kind = format === "MOVIE" ? "movie" : "series";
 
@@ -179,8 +223,9 @@ export function normalizeAnimeItem(raw, extra = {}) {
     : [];
 
   const overview = stripHtml(raw.description || raw.overview || "").slice(0, 1200);
-  const poster = pickHttpsUrl(raw.cover_url || raw.poster || raw.image);
+  const poster = pickHttpsUrl(raw.cover_url || raw.poster || raw.image || raw.coverImage?.large);
   const backdrop = pickHttpsUrl(raw.banner_url || raw.background_url || raw.backdrop || poster);
+  const posterHeaders = poster ? getImageHeaders(poster) : undefined;
 
   const item = {
     id,
@@ -190,6 +235,7 @@ export function normalizeAnimeItem(raw, extra = {}) {
     ...(year ? { year } : {}),
     ...(poster ? { poster } : {}),
     ...(backdrop ? { backdrop } : {}),
+    ...(posterHeaders ? { headers: posterHeaders } : {}),
     ...(overview ? { overview } : {}),
     ...(genres.length ? { genres } : {}),
     ...(rating !== null ? { rating } : {}),
@@ -269,13 +315,21 @@ export function clearMiruroCache() {
 
 function looksLikeAnimeEntry(x) {
   if (!x || typeof x !== "object" || Array.isArray(x)) return false;
+  const hasId = (typeof x.id === "string" && x.id.trim().length > 0) || (typeof x.id === "number" && x.id > 0);
+  if (!hasId) return false;
   return (
-    typeof x.id === "string" &&
-    (typeof x.title === "string" || (x.title && typeof x.title === "object")) &&
-    (typeof x.cover_url === "string" ||
-      typeof x.poster === "string" ||
-      typeof x.format === "string" ||
-      typeof x.episode_count === "number")
+    typeof x.title === "string" ||
+    (x.title && typeof x.title === "object") ||
+    typeof x.name === "string"
+  ) && (
+    typeof x.cover_url === "string" ||
+    typeof x.poster === "string" ||
+    typeof x.image === "string" ||
+    typeof x.format === "string" ||
+    typeof x.episode_count === "number" ||
+    (x.episode_counts && typeof x.episode_counts === "object") ||
+    typeof x.season_year === "number" ||
+    typeof x.description === "string"
   );
 }
 
@@ -347,30 +401,83 @@ export async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor 
   };
 }
 
-export async function fetchSvelteKitPage(path, ctx = {}, followRedirect = true) {
+function buildSvelteKitRedirectPath(loc, prevPath) {
+  let targetPath = String(loc || "").trim();
+  if (targetPath.startsWith("https://miruro.cx/")) {
+    targetPath = targetPath.slice("https://miruro.cx".length);
+  } else if (targetPath.startsWith("https://")) {
+    try {
+      const u = new URL(targetPath);
+      if (u.hostname === "miruro.cx" || u.hostname.endsWith(".miruro.cx")) {
+        targetPath = `${u.pathname}${u.search}`;
+      } else {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  } else if (!targetPath.startsWith("/")) {
+    return null;
+  }
+
+  const qIdx = targetPath.indexOf("?");
+  const rawPathname = qIdx >= 0 ? targetPath.slice(0, qIdx) : targetPath;
+  const cleanTarget = rawPathname.replace(/\/__data\.json$/, "").replace(/\/+$/, "");
+  const nextParams = new URLSearchParams(qIdx >= 0 ? targetPath.slice(qIdx + 1) : "");
+
+  if (typeof prevPath === "string" && prevPath.includes("?")) {
+    const prevParams = new URLSearchParams(prevPath.slice(prevPath.indexOf("?") + 1));
+    if (prevParams.get("ep") && !nextParams.get("ep")) {
+      nextParams.set("ep", prevParams.get("ep"));
+    }
+    if (prevParams.get("audio") && !nextParams.get("audio")) {
+      nextParams.set("audio", prevParams.get("audio"));
+    }
+  }
+  if (!nextParams.has("x-sveltekit-invalidated")) {
+    nextParams.set("x-sveltekit-invalidated", "01");
+  }
+
+  const prefix = cleanTarget || "";
+  return `${prefix}/__data.json?${nextParams.toString()}`;
+}
+
+export async function fetchSvelteKitPage(path, ctx = {}, maxRedirects = 3, seenPaths = null) {
   await null;
+  const visited = seenPaths instanceof Set ? seenPaths : new Set();
+  visited.add(path);
+
   const raw = await httpGetJson(path, {
     op: ctx.op || "sveltekit",
     corrId: ctx.corrId,
-    shape: SHAPE_SVELTEKIT_DATA,
+    shape: ctx.strict ? SHAPE_WATCH_ENVELOPE : SHAPE_SVELTEKIT_DATA,
   });
 
   const decoded = decodeSvelteKitData(raw);
-  if (decoded.redirect && followRedirect) {
-    const loc = decoded.redirect;
-    let targetPath = loc;
-    if (loc.startsWith("https://miruro.cx/")) {
-      targetPath = loc.slice("https://miruro.cx".length);
-    } else if (!loc.startsWith("/")) {
-      return decoded;
+  if (decoded.redirect && maxRedirects > 0) {
+    const nextPath = buildSvelteKitRedirectPath(decoded.redirect, path);
+    if (nextPath && !visited.has(nextPath)) {
+      logger.info(ctx.op || "sveltekit", ctx.corrId || "-", "follow_redirect", {
+        to: nextPath.split("?")[0],
+      });
+      return fetchSvelteKitPage(nextPath, ctx, maxRedirects - 1, visited);
     }
-    const cleanTarget = targetPath.split("?")[0].replace(/\/__data\.json$/, "");
-    const query = targetPath.includes("?") ? targetPath.slice(targetPath.indexOf("?")) : "?x-sveltekit-invalidated=01";
-    const nextPath = `${cleanTarget}/__data.json${query}`;
-    logger.info(ctx.op || "sveltekit", ctx.corrId || "-", "follow_redirect", { to: cleanTarget });
-    return fetchSvelteKitPage(nextPath, ctx, false);
   }
-  return decoded;
+
+  if (ctx.strict) {
+    if (!raw || raw.type !== "data" || !Array.isArray(raw.nodes) || raw.nodes.length === 0) {
+      throw new MiruroError(
+        decoded.redirect ? "not_found" : "unavailable",
+        decoded.redirect ? ERROR_KIND.NOT_FOUND : ERROR_KIND.VALIDATION_ERROR,
+        `Strict SvelteKit validation failed on ${path.split("?")[0]}`,
+      );
+    }
+  }
+
+  return {
+    ...decoded,
+    finalPath: path,
+  };
 }
 
 export async function fetchDiscover(ctx = {}) {
@@ -416,7 +523,9 @@ export async function fetchSchedule(ctx = {}) {
 
 function findPrimaryAnimeObject(merged, targetId) {
   if (!merged || typeof merged !== "object") return null;
-  if (looksLikeAnimeEntry(merged) && (!targetId || merged.id === targetId)) return merged;
+  if (looksLikeAnimeEntry(merged) && (!targetId || sanitizeId(merged.id) === sanitizeId(targetId))) {
+    return merged;
+  }
 
   const visited = new Set();
   function walk(node, depth) {
@@ -455,24 +564,67 @@ function findPrimaryAnimeObject(merged, targetId) {
   return walk(merged, 0);
 }
 
+function isEpisodeLike(el) {
+  if (!el || typeof el !== "object" || Array.isArray(el)) return false;
+  return (
+    "episode" in el ||
+    "number" in el ||
+    "ep" in el ||
+    "episodeNumber" in el ||
+    "episode_number" in el ||
+    "epNum" in el ||
+    "num" in el
+  );
+}
+
 function extractRawEpisodes(merged) {
   if (!merged || typeof merged !== "object") return [];
   const visited = new Set();
   const candidates = [];
 
+  function pushList(list) {
+    if (!Array.isArray(list)) return;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] && typeof list[i] === "object") candidates.push(list[i]);
+    }
+  }
+
+  function pushEpisodeContainer(container) {
+    if (!container || typeof container !== "object") return;
+    if (Array.isArray(container)) {
+      pushList(container);
+      return;
+    }
+    const subKeys = ["sub", "dub", "raw", "episodes", "items", "list"];
+    let matched = false;
+    for (let i = 0; i < subKeys.length; i++) {
+      const val = container[subKeys[i]];
+      if (Array.isArray(val)) {
+        pushList(val);
+        matched = true;
+      }
+    }
+    if (!matched) {
+      const numericKeys = Object.keys(container).filter((k) => /^\d+$/.test(k));
+      if (numericKeys.length > 0) {
+        for (let i = 0; i < numericKeys.length; i++) {
+          const v = container[numericKeys[i]];
+          if (v && typeof v === "object") {
+            candidates.push({ number: Number(numericKeys[i]), ...v });
+          }
+        }
+      }
+    }
+  }
+
   function walk(node, depth) {
-    if (!node || typeof node !== "object" || depth > 6) return;
+    if (!node || typeof node !== "object" || depth > 7) return;
     if (visited.has(node)) return;
     visited.add(node);
 
     if (Array.isArray(node)) {
-      if (
-        node.length > 0 &&
-        node[0] &&
-        typeof node[0] === "object" &&
-        ("episode" in node[0] || "number" in node[0] || "ep" in node[0] || "episodeNumber" in node[0])
-      ) {
-        candidates.push(...node);
+      if (node.length > 0 && isEpisodeLike(node[0])) {
+        pushList(node);
         return;
       }
       for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
@@ -482,8 +634,8 @@ function extractRawEpisodes(merged) {
     const keys = Object.keys(node);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (k === "episodes" && Array.isArray(node[k])) {
-        candidates.push(...node[k]);
+      if (k === "episodes" || k === "episodeList" || k === "episodesList") {
+        pushEpisodeContainer(node[k]);
       } else {
         walk(node[k], depth + 1);
       }
@@ -498,8 +650,8 @@ export async function fetchInfo(refOrId, maybeSlug, ctx = {}) {
   await null;
   const parsed = parseRef(refOrId);
   const id = parsed.id || sanitizeId(refOrId);
-  const slug = maybeSlug || parsed.slug || "anime";
-  if (!id) {
+  const inputSlug = cleanSlug(maybeSlug || parsed.slug, id);
+  if (!id || id === "item") {
     throw new MiruroError("not_found", ERROR_KIND.NOT_FOUND, "Missing anime id");
   }
 
@@ -507,10 +659,29 @@ export async function fetchInfo(refOrId, maybeSlug, ctx = {}) {
   const cached = readCache(cacheKey);
   if (cached) return cached;
 
-  const path = `/info/${encodeURIComponent(id)}/${encodeURIComponent(slug)}/__data.json?x-sveltekit-invalidated=01`;
-  const decoded = await fetchSvelteKitPage(path, ctx);
+  const primaryPath = `/info/${encodeURIComponent(id)}/${encodeURIComponent(inputSlug)}/__data.json?x-sveltekit-invalidated=01`;
+  let decoded;
+  try {
+    decoded = await fetchSvelteKitPage(primaryPath, ctx, 3);
+  } catch (err) {
+    if (err instanceof MiruroError && err.kind === ERROR_KIND.NOT_FOUND) {
+      const fallbackPath = `/info/${encodeURIComponent(id)}/__data.json?x-sveltekit-invalidated=01`;
+      decoded = await fetchSvelteKitPage(fallbackPath, ctx, 3);
+    } else {
+      throw err;
+    }
+  }
+
   const rawAnime = findPrimaryAnimeObject(decoded.merged, id) || decoded.merged?.anime || decoded.merged;
-  const normalized = normalizeAnimeItem({ id, slug, ...(rawAnime || {}) });
+  const routeSlugMatch = String(decoded.finalPath || "").match(/\/info\/[^/]+\/([^/?#]+)\/__data\.json/i);
+  const canonicalSlug = cleanSlug(
+    routeSlugMatch ? decodeURIComponent(routeSlugMatch[1]) : rawAnime?.slug || inputSlug,
+    rawAnime?.title?.romaji || rawAnime?.title?.english || rawAnime?.title || inputSlug,
+  );
+
+  const normalized = normalizeAnimeItem({ id, slug: canonicalSlug, ...(rawAnime || {}) });
+  const itemSlug = parseRef(normalized?.ref).slug || canonicalSlug;
+  const preferredAudio = getPreferredAudio();
 
   const rawEps = extractRawEpisodes(decoded.merged);
   const episodes = [];
@@ -518,17 +689,19 @@ export async function fetchInfo(refOrId, maybeSlug, ctx = {}) {
   for (let i = 0; i < rawEps.length; i++) {
     const e = rawEps[i];
     if (!e || typeof e !== "object") continue;
-    const num = Number(e.number ?? e.episode ?? e.ep ?? e.episodeNumber ?? i + 1);
+    const rawNum = e.number ?? e.episode ?? e.ep ?? e.episodeNumber ?? e.episode_number ?? e.epNum ?? e.num ?? i + 1;
+    const num = Math.floor(Number(rawNum));
     if (!Number.isFinite(num) || num <= 0) continue;
     if (seenEp.has(num)) continue;
     seenEp.add(num);
+    const thumb = pickHttpsUrl(e.thumbnail || e.image || e.snapshot);
     episodes.push({
       id: `${id}-ep-${num}`,
-      ref: encodeEpisodeRef(id, slug, num, "sub"),
+      ref: encodeEpisodeRef(id, itemSlug, num, preferredAudio),
       season: 1,
-      number: Math.floor(num),
-      title: String(e.title || e.name || `Episodio ${Math.floor(num)}`).slice(0, 140),
-      ...(pickHttpsUrl(e.thumbnail || e.image) ? { poster: pickHttpsUrl(e.thumbnail || e.image) } : {}),
+      number: num,
+      title: String(e.title || e.name || `Episodio ${num}`).slice(0, 140),
+      ...(thumb ? { poster: thumb } : {}),
     });
   }
 
@@ -537,7 +710,7 @@ export async function fetchInfo(refOrId, maybeSlug, ctx = {}) {
     for (let n = 1; n <= count; n++) {
       episodes.push({
         id: `${id}-ep-${n}`,
-        ref: encodeEpisodeRef(id, slug, n, "sub"),
+        ref: encodeEpisodeRef(id, itemSlug, n, preferredAudio),
         season: 1,
         number: n,
         title: `Episodio ${n}`,
@@ -549,6 +722,7 @@ export async function fetchInfo(refOrId, maybeSlug, ctx = {}) {
 
   const result = {
     item: normalized,
+    slug: itemSlug,
     episodes,
     raw: decoded.merged,
   };
@@ -559,18 +733,28 @@ export async function fetchInfo(refOrId, maybeSlug, ctx = {}) {
 export async function fetchWatch(id, slug, { ep = 1, audio = "sub" } = {}, ctx = {}) {
   await null;
   const cleanId = sanitizeId(id);
-  const cleanSlug = slugifyTitle(slug || "anime");
+  const resolvedSlug = cleanSlug(slug, cleanId);
+  const epNum = Math.max(1, Math.floor(Number(ep) || 1));
+  const track = audio === "dub" ? "dub" : "sub";
+
   const params = new URLSearchParams({
-    ep: String(ep || 1),
-    audio: audio === "dub" ? "dub" : "sub",
+    ep: String(epNum),
+    audio: track,
     "x-sveltekit-invalidated": "01",
   });
-  const path = `/watch/${encodeURIComponent(cleanId)}/${encodeURIComponent(cleanSlug)}/__data.json?${params.toString()}`;
-  const decoded = await fetchSvelteKitPage(path, ctx, true);
+  const path = `/watch/${encodeURIComponent(cleanId)}/${encodeURIComponent(resolvedSlug)}/__data.json?${params.toString()}`;
+  const decoded = await fetchSvelteKitPage(path, { ...ctx, strict: true }, 3);
+
+  const finalCleanPath = String(decoded.finalPath || path)
+    .split("?")[0]
+    .replace(/\/__data\.json$/, "");
+
+  const watchUrl = `${BASE_URL}${finalCleanPath.startsWith("/watch/") ? finalCleanPath : `/watch/${encodeURIComponent(cleanId)}/${encodeURIComponent(resolvedSlug)}`}?ep=${encodeURIComponent(String(epNum))}&audio=${track}`;
+
   return {
     merged: decoded.merged,
     nodes: decoded.nodes,
-    watchUrl: `${BASE_URL}/watch/${encodeURIComponent(cleanId)}/${encodeURIComponent(cleanSlug)}?ep=${encodeURIComponent(String(ep || 1))}&audio=${audio === "dub" ? "dub" : "sub"}`,
+    watchUrl,
   };
 }
 

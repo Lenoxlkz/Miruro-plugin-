@@ -1,30 +1,19 @@
 // Playback resolver export (`resolve`) for Miruro episodes/movies.
-// Extracts direct stream URLs from SvelteKit watch data or falls back to kino.browser.capture.
+// Strictly validates watch data, extracts direct streams, or falls back to kino.browser.capture.
 
 import { withExportMiddleware } from "../core/middleware.js";
 import { MiruroError, ERROR_KIND } from "../core/errors.js";
 import { logger } from "../core/logger.js";
-import { BASE_URL, getAuthHeaders } from "../core/http.js";
+import { BASE_URL, getAuthHeaders, isMiruroHost } from "../core/http.js";
 import {
   fetchWatch,
   fetchSourceStatus,
+  getPreferredAudio,
   parseRef,
   encodeEpisodeRef,
 } from "../api/miruro.js";
 
 const STREAM_URL_RE = /^https:\/\/[^\s"'<>]+(?:\.m3u8|\.mp4|\.mpd|\/playlist|\/master|manifest)/i;
-
-function getPreferredAudio() {
-  try {
-    if (typeof kino !== "undefined" && kino.config) {
-      const pref = String(kino.config.get("audioPref") || "").toLowerCase();
-      if (pref === "dub") return "dub";
-    }
-  } catch {
-    // Ignore
-  }
-  return "sub";
-}
 
 function collectWatchStreams(merged) {
   const streams = [];
@@ -33,7 +22,7 @@ function collectWatchStreams(merged) {
   const visited = new Set();
 
   function walk(node, depth) {
-    if (!node || typeof node !== "object" || depth > 7) return;
+    if (!node || typeof node !== "object" || depth > 8) return;
     if (visited.has(node)) return;
     visited.add(node);
 
@@ -42,8 +31,7 @@ function collectWatchStreams(merged) {
       return;
     }
 
-    // Stream candidate
-    const candidateUrl = node.url || node.file || node.src || node.streamUrl;
+    const candidateUrl = node.url || node.file || node.src || node.streamUrl || node.hls || node.link;
     if (typeof candidateUrl === "string" && candidateUrl.startsWith("https://")) {
       const lower = candidateUrl.toLowerCase();
       const kind = String(node.kind || node.type || "").toLowerCase();
@@ -62,7 +50,6 @@ function collectWatchStreams(merged) {
       }
     }
 
-    // Intro/outro skip segments
     if (!skip && node.intro && typeof node.intro === "object") {
       const start = Number(node.intro.start);
       const end = Number(node.intro.end);
@@ -92,6 +79,22 @@ function buildAudioAlternatives(id, slug, ep, currentAudio) {
   ];
 }
 
+function buildStreamHeaders(streamUrl, explicitHeaders, authHeaders) {
+  if (explicitHeaders && typeof explicitHeaders === "object") {
+    const clean = { ...explicitHeaders };
+    delete clean.Origin;
+    delete clean.origin;
+    return clean;
+  }
+  if (isMiruroHost(streamUrl)) {
+    return {
+      Referer: `${BASE_URL}/`,
+      "User-Agent": authHeaders["User-Agent"],
+    };
+  }
+  return undefined;
+}
+
 export const resolve = withExportMiddleware("resolve", async (ctx, ref, options = {}) => {
   await null;
   const parsed = parseRef(ref);
@@ -104,7 +107,7 @@ export const resolve = withExportMiddleware("resolve", async (ctx, ref, options 
 
   const watchData = await fetchWatch(parsed.id, parsed.slug, { ep, audio }, ctx);
 
-  // Best-effort source status probe (never blocks resolve if endpoint omits/fails)
+  // Strict source-status validation probe (non-blocking if player backend is transitioning)
   try {
     await fetchSourceStatus({ id: parsed.id, n: ep, track: audio }, ctx);
   } catch (err) {
@@ -114,34 +117,40 @@ export const resolve = withExportMiddleware("resolve", async (ctx, ref, options 
   }
 
   const extracted = collectWatchStreams(watchData.merged);
-  const authHeaders = getAuthHeaders();
+  const authHeaders = getAuthHeaders(watchData.watchUrl);
 
   if (extracted.streams.length > 0) {
     const primary = extracted.streams[0];
-    const rest = extracted.streams.slice(1, 5).map((s) => ({
-      url: s.url,
-      label: s.label,
-      headers: s.headers || { Referer: `${BASE_URL}/`, "User-Agent": authHeaders["User-Agent"] },
-    }));
+    const primaryHeaders = buildStreamHeaders(primary.url, primary.headers, authHeaders);
+    const rest = extracted.streams.slice(1, 5).map((s) => {
+      const hdrs = buildStreamHeaders(s.url, s.headers, authHeaders);
+      return {
+        url: s.url,
+        label: s.label,
+        ...(hdrs ? { headers: hdrs } : {}),
+      };
+    });
 
     return {
       url: primary.url,
-      headers: primary.headers || { Referer: `${BASE_URL}/`, "User-Agent": authHeaders["User-Agent"] },
+      ...(primaryHeaders ? { headers: primaryHeaders } : {}),
       ...(extracted.subtitles.length ? { subtitles: extracted.subtitles.slice(0, 10) } : {}),
       ...(extracted.skip ? { skip: extracted.skip } : {}),
       alternatives: [...rest, ...buildAudioAlternatives(parsed.id, parsed.slug, ep, audio)],
     };
   }
 
-  // Fallback: Hidden browser capture when stream is loaded dynamically by player embed
+  // Fallback: hidden WebView capture when stream manifests load dynamically on /watch/
   if (typeof kino !== "undefined" && kino.browser && typeof kino.browser.capture === "function") {
     logger.info("resolve", ctx.corrId, "browser_capture_start", { ep, audio });
+    const captureHeaders = {
+      Referer: `${BASE_URL}/`,
+      "User-Agent": authHeaders["User-Agent"],
+      ...(authHeaders.Cookie ? { Cookie: authHeaders.Cookie } : {}),
+    };
     const captured = await kino.browser.capture(watchData.watchUrl, {
-      timeoutMs: 18000,
-      headers: {
-        Referer: `${BASE_URL}/`,
-        "User-Agent": authHeaders["User-Agent"],
-      },
+      timeoutMs: 20000,
+      headers: captureHeaders,
     });
 
     const streamUrl =
@@ -149,9 +158,10 @@ export const resolve = withExportMiddleware("resolve", async (ctx, ref, options 
       (Array.isArray(captured?.urls) ? captured.urls.find((u) => typeof u === "string" && u.startsWith("https://")) : null);
 
     if (streamUrl) {
+      const resolvedHeaders = buildStreamHeaders(streamUrl, captured.headers, authHeaders);
       return {
         url: streamUrl,
-        headers: captured.headers || { Referer: `${BASE_URL}/`, "User-Agent": authHeaders["User-Agent"] },
+        ...(resolvedHeaders ? { headers: resolvedHeaders } : {}),
         ...(Array.isArray(captured.subtitles) && captured.subtitles.length
           ? { subtitles: captured.subtitles }
           : {}),

@@ -2,6 +2,7 @@
 
 import { useState } from "react";
 import {
+  AlertTriangle,
   ArrowLeft,
   ChevronRight,
   Film,
@@ -26,6 +27,8 @@ export interface ScreenTreeNode {
   hint?: string;
   icon?: string;
   variant?: string;
+  role?: string;
+  action?: { label?: string; onTap?: unknown };
   image?: string;
   url?: string;
   value?: unknown;
@@ -185,6 +188,61 @@ function RenderNode({
               </div>
             );
           })}
+        </div>
+      );
+    }
+
+    case "banner": {
+      const isWarning = node.role === "warning" || !node.role;
+      const isError = node.role === "error";
+      return (
+        <div
+          className={`rounded-xl border p-3.5 ${
+            isError
+              ? "border-rose-500/40 bg-rose-950/60"
+              : isWarning
+                ? "border-amber-500/40 bg-amber-950/45"
+                : "border-indigo-500/40 bg-indigo-950/45"
+          }`}
+        >
+          <div className="flex flex-col gap-2.5 sm:flex-row sm:items-center sm:justify-between">
+            <div className="flex items-start gap-2.5">
+              <AlertTriangle
+                className={`mt-0.5 h-4 w-4 shrink-0 ${
+                  isError
+                    ? "text-rose-300"
+                    : isWarning
+                      ? "text-amber-300"
+                      : "text-indigo-300"
+                }`}
+                aria-hidden="true"
+              />
+              <div className="space-y-0.5">
+                {node.title && (
+                  <p className="font-[family-name:var(--font-display)] text-xs font-semibold text-white">
+                    {node.title}
+                  </p>
+                )}
+                {node.text && (
+                  <p className="text-[11px] leading-relaxed text-slate-200">{node.text}</p>
+                )}
+              </div>
+            </div>
+            {node.action?.label && (
+              <span
+                className={`inline-flex shrink-0 items-center justify-center gap-1.5 self-start rounded-lg px-3 py-1.5 text-xs font-semibold sm:self-center ${
+                  isError
+                    ? "bg-rose-500 text-white"
+                    : isWarning
+                      ? "bg-amber-400 text-slate-950"
+                      : "bg-indigo-500 text-white"
+                } ${isTv ? "ring-2 ring-amber-200/70" : ""}`}
+              >
+                <Lock className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>{node.action.label}</span>
+              </span>
+            )}
+          </div>
         </div>
       );
     }
@@ -357,8 +415,8 @@ function RenderNode({
             <span className="font-mono text-indigo-300">Subtitulado (SUB)</span>
           </div>
           <div className="flex items-center justify-between text-xs">
-            <span className="text-slate-200">Cookie cf_clearance / User-Agent</span>
-            <span className="text-slate-400">Opcional (TV)</span>
+            <span className="text-slate-200">Cookies (CF + sesión · hasta 1,500 chars)</span>
+            <span className="text-slate-400">Chrome 140 / Opcional TV</span>
           </div>
         </div>
       );

@@ -6,12 +6,20 @@ import { withScreenMiddleware } from "../core/middleware.js";
 import { isEnglish, logger } from "../core/logger.js";
 import { ERROR_KIND, MiruroError, buildUserMessage } from "../core/errors.js";
 import {
+  getCombinedCookie,
+  getImageHeaders,
+  isSessionExpired,
+  markSessionExpired,
+} from "../core/http.js";
+import {
+  cleanSlug,
   fetchTrending,
   fetchDiscover,
   fetchSchedule,
   fetchInfo,
   searchBrowse,
   parseRef,
+  sanitizeId,
   slugifyTitle,
 } from "../api/miruro.js";
 import { runVerifySession } from "./settings.js";
@@ -23,15 +31,52 @@ function cleanArgId(raw) {
   return s.slice(0, 128);
 }
 
+function resolveOpenArgs(route) {
+  const params = route && typeof route.params === "object" && route.params ? route.params : null;
+  const legacyArgs = route && typeof route.args === "object" && route.args ? route.args : null;
+  if (params && (params.id || params.ref || params.slug)) return params;
+  if (legacyArgs && (legacyArgs.id || legacyArgs.ref || legacyArgs.slug)) return legacyArgs;
+  return params || legacyArgs || {};
+}
+
+function shouldShowCloudflareBanner(state) {
+  return Boolean(
+    isSessionExpired() ||
+      state?.cfExpired === true ||
+      state?.errorKind === ERROR_KIND.CLOUDFLARE_CHALLENGE ||
+      state?.searchErrorKind === ERROR_KIND.CLOUDFLARE_CHALLENGE ||
+      state?.detail?.errorKind === ERROR_KIND.CLOUDFLARE_CHALLENGE,
+  );
+}
+
+function buildCloudflareBanner() {
+  return {
+    type: "banner",
+    key: "cfExpiredBanner",
+    role: "warning",
+    title: "Verificación de Cloudflare requerida",
+    titleEn: "Cloudflare verification required",
+    text: "Las cookies guardadas caducaron o Miruro pidió nueva verificación.",
+    textEn: "Saved cookies expired or Miruro requested a new verification.",
+    action: {
+      label: "Verificar sesión",
+      labelEn: "Verify session",
+      onTap: { event: "verifySession", timeoutMs: 30000 },
+    },
+  };
+}
+
 function withScreenOpenArgs(item) {
   const parsed = parseRef(item.ref);
+  const id = parsed.id || sanitizeId(item.id);
+  const slug = cleanSlug(parsed.slug, item.title || id);
   return {
     ...item,
     open: {
       screen: {
         args: {
-          id: parsed.id || item.id,
-          slug: parsed.slug || slugifyTitle(item.title),
+          id,
+          slug,
           ref: item.ref,
           title: item.title,
         },
@@ -128,6 +173,10 @@ function buildHomeBody(state, device) {
   const items = Array.isArray(state.items?.[category]) ? state.items[category] : [];
   const children = [];
 
+  if (shouldShowCloudflareBanner(state)) {
+    children.push(buildCloudflareBanner());
+  }
+
   children.push({
     type: "TabBar",
     key: "categoryTabs",
@@ -151,8 +200,8 @@ function buildHomeBody(state, device) {
       icon: "movie",
       title: "Sin títulos disponibles",
       titleEn: "No titles available",
-      text: "Toca Reintentar o verifica tu sesión en Ajustes si Miruro solicita validación.",
-      textEn: "Tap Retry or verify your session in Settings if Miruro asks for validation.",
+      text: "Toca Reintentar o verifica tu sesión si Miruro solicita validación.",
+      textEn: "Tap Retry or verify your session if Miruro asks for validation.",
     });
     children.push({
       type: "ElevatedButton",
@@ -166,12 +215,15 @@ function buildHomeBody(state, device) {
   } else {
     const featured = items[0];
     if (featured) {
+      const heroImg = featured.backdrop || featured.poster;
+      const heroHeaders = heroImg ? getImageHeaders(heroImg) : undefined;
       children.push({
         type: "heroCard",
         key: `hero_${featured.id}`,
         title: featured.title,
         text: (featured.overview || (featured.genres || []).join(" · ") || "Disponible en Miruro").slice(0, 180),
-        ...(featured.backdrop || featured.poster ? { image: featured.backdrop || featured.poster } : {}),
+        ...(heroImg ? { image: heroImg } : {}),
+        ...(heroHeaders ? { headers: heroHeaders } : {}),
         buttons: [
           {
             type: "ElevatedButton",
@@ -215,22 +267,26 @@ function buildSearchBody(state) {
   const results = Array.isArray(state.searchResults) ? state.searchResults : [];
   const query = String(state.searchQuery || "");
 
-  const children = [
-    {
-      type: "TextField",
-      key: "searchBox",
-      kind: "search",
-      labelText: "Buscar anime en Miruro",
-      labelTextEn: "Search anime on Miruro",
-      hintText: "Ej. Jujutsu Kaisen, Frieren...",
-      hintTextEn: "E.g. Jujutsu Kaisen, Frieren...",
-      trailingIcon: "search",
-      trailingLabel: "Buscar",
-      trailingLabelEn: "Search",
-      onTrailingTap: "runSearch",
-      onSubmitted: "runSearch",
-    },
-  ];
+  const children = [];
+
+  if (shouldShowCloudflareBanner(state)) {
+    children.push(buildCloudflareBanner());
+  }
+
+  children.push({
+    type: "TextField",
+    key: "searchBox",
+    kind: "search",
+    labelText: "Buscar anime en Miruro",
+    labelTextEn: "Search anime on Miruro",
+    hintText: "Ej. Jujutsu Kaisen, Frieren...",
+    hintTextEn: "E.g. Jujutsu Kaisen, Frieren...",
+    trailingIcon: "search",
+    trailingLabel: "Buscar",
+    trailingLabelEn: "Search",
+    onTrailingTap: "runSearch",
+    onSubmitted: "runSearch",
+  });
 
   if (state.searchErrorMessage) {
     children.push(buildErrorCard(state.searchErrorKind, state.searchErrorMessage));
@@ -294,18 +350,15 @@ function buildSearchBody(state) {
 
 function buildSettingsBody(state) {
   const summary = logger.getSummary();
-  const hasCookie = (() => {
-    try {
-      return Boolean(
-        (typeof kino !== "undefined" && kino.config && String(kino.config.get("cfCookie") || "").trim()) ||
-          (typeof kino !== "undefined" && kino.storage && kino.storage.get("miruro_cf_cookie")),
-      );
-    } catch {
-      return false;
-    }
-  })();
+  const expired = isSessionExpired() || state?.cfExpired === true;
+  const hasCookie = Boolean(getCombinedCookie());
 
-  const children = [
+  const children = [];
+  if (expired) {
+    children.push(buildCloudflareBanner());
+  }
+
+  children.push(
     {
       type: "Card",
       key: "sessionCard",
@@ -326,13 +379,17 @@ function buildSettingsBody(state) {
               type: "Text",
               style: "p",
               canRequestFocus: true,
-              color: hasCookie ? "success" : "muted",
-              text: hasCookie
-                ? "Sesión verificada (cookie guardada de forma local)."
-                : "Sin cookie guardada. Si Miruro pide verificación, abre el navegador.",
-              textEn: hasCookie
-                ? "Session verified (cookie stored locally)."
-                : "No stored cookie. If Miruro asks for verification, open the browser.",
+              color: expired ? "warning" : hasCookie ? "success" : "muted",
+              text: expired
+                ? "Cloudflare pidió nueva verificación. Abre la ventana web y pulsa Listo cuando cargue miruro.cx."
+                : hasCookie
+                  ? "Sesión verificada (cookies guardadas de forma local)."
+                  : "Sin cookies guardadas. Si Miruro pide verificación, abre la ventana web.",
+              textEn: expired
+                ? "Cloudflare requested a new verification. Open the web window and tap Done once miruro.cx loads."
+                : hasCookie
+                  ? "Session verified (cookies stored locally)."
+                  : "No stored cookies. If Miruro asks for verification, open the web window.",
             },
             {
               type: "ElevatedButton",
@@ -393,7 +450,7 @@ function buildSettingsBody(state) {
         },
       ],
     },
-  ];
+  );
 
   return {
     type: "SingleChildScrollView",
@@ -416,11 +473,70 @@ function buildDetailScreen(state) {
   const shareNode = buildShareSheet(state.share || null);
 
   const bodyChildren = [];
+  if (shouldShowCloudflareBanner(state)) {
+    bodyChildren.push(buildCloudflareBanner());
+  }
+
   if (detail.errorMessage) {
     bodyChildren.push(buildErrorCard(detail.errorKind, detail.errorMessage));
   } else if (detail.loading || !item) {
     bodyChildren.push(buildSkeletonGrid());
   } else {
+    const posterHeaders = item.poster ? getImageHeaders(item.poster) : undefined;
+    const firstEp = episodes[0] || null;
+    const actionButtons = [];
+
+    if (firstEp) {
+      actionButtons.push({
+        type: "ElevatedButton",
+        key: "playFirstEpisode",
+        icon: "play",
+        labelText: episodes.length > 1 ? `Reproducir Ep ${firstEp.number}` : "Reproducir ahora",
+        labelTextEn: episodes.length > 1 ? `Play Ep ${firstEp.number}` : "Play now",
+        autofocus: true,
+        onPressed: {
+          go: {
+            play: {
+              ref: firstEp.ref,
+              kind: "episode",
+              id: sanitizeId(firstEp.id || `${item.id}-ep-${firstEp.number}`),
+              title: `${item.title} · Ep ${firstEp.number}`.slice(0, 140),
+              ...(item.adult === true ? { adult: true } : {}),
+            },
+          },
+        },
+      });
+    }
+
+    actionButtons.push({
+      type: firstEp ? "TextButton" : "ElevatedButton",
+      key: "openInKinoTitle",
+      icon: "movie",
+      labelText: "Abrir en Kino",
+      labelTextEn: "Open in Kino",
+      ...(!firstEp ? { autofocus: true } : {}),
+      onPressed: {
+        go: {
+          title: {
+            ref: item.ref,
+            kind: item.kind || "series",
+            id: sanitizeId(item.id),
+            title: item.title,
+            ...(item.adult === true ? { adult: true } : {}),
+          },
+        },
+      },
+    });
+
+    actionButtons.push({
+      type: "TextButton",
+      key: "shareTitleBtn",
+      icon: "share",
+      labelText: "Compartir",
+      labelTextEn: "Share",
+      onPressed: { event: "openShare", arg: "title" },
+    });
+
     bodyChildren.push({
       type: "Row",
       wrap: true,
@@ -433,6 +549,7 @@ function buildDetailScreen(state) {
                 type: "Image",
                 key: "detailPoster",
                 url: item.poster,
+                ...(posterHeaders ? { headers: posterHeaders } : {}),
                 aspect: "2:3",
                 width: { compact: 120, expanded: 160 },
                 borderRadius: "medium",
@@ -487,35 +604,7 @@ function buildDetailScreen(state) {
               type: "Row",
               wrap: true,
               gap: 12,
-              children: [
-                {
-                  type: "ElevatedButton",
-                  key: "openInKinoTitle",
-                  icon: "play",
-                  labelText: "Abrir en Kino",
-                  labelTextEn: "Open in Kino",
-                  autofocus: true,
-                  onPressed: {
-                    go: {
-                      title: {
-                        ref: item.ref,
-                        kind: item.kind || "series",
-                        id: item.id,
-                        title: item.title,
-                        ...(item.adult === true ? { adult: true } : {}),
-                      },
-                    },
-                  },
-                },
-                {
-                  type: "TextButton",
-                  key: "shareTitleBtn",
-                  icon: "share",
-                  labelText: "Compartir",
-                  labelTextEn: "Share",
-                  onPressed: { event: "openShare", arg: "title" },
-                },
-              ],
+              children: actionButtons,
             },
           ],
         },
@@ -531,7 +620,7 @@ function buildDetailScreen(state) {
         text: `Episodios (${episodes.length})`,
         textEn: `Episodes (${episodes.length})`,
       });
-      const shownEps = episodes.slice(0, 40);
+      const shownEps = episodes.slice(0, 60);
       for (let i = 0; i < shownEps.length; i++) {
         const ep = shownEps[i];
         bodyChildren.push({
@@ -547,8 +636,8 @@ function buildDetailScreen(state) {
               play: {
                 ref: ep.ref,
                 kind: "episode",
-                id: `${item.id}-ep-${ep.number}`,
-                title: `${item.title} · Ep ${ep.number}`,
+                id: sanitizeId(ep.id || `${item.id}-ep-${ep.number}`),
+                title: `${item.title} · Ep ${ep.number}`.slice(0, 140),
                 ...(item.adult === true ? { adult: true } : {}),
               },
             },
@@ -606,7 +695,11 @@ export const screen = withScreenMiddleware("screen", async (_ctx, payload = {}) 
   await null;
   const { state = {}, route = { name: "main" }, device = "phone" } = payload;
 
-  if (route?.name === "detail") {
+  const openArgs = resolveOpenArgs(route);
+  if (
+    route?.name === "detail" ||
+    ((openArgs.id || openArgs.ref) && !state.items && !state.searchResults && state.detail?.item)
+  ) {
     return buildDetailScreen(state);
   }
 
@@ -695,17 +788,20 @@ async function loadCategoryData(category, ctx) {
 
 async function loadDetailFromArgs(args, ctx) {
   await null;
-  const id = cleanArgId(args?.id || parseRef(args?.ref).id);
-  const slug = slugifyTitle(args?.slug || parseRef(args?.ref).slug || args?.title || id);
+  const parsed = parseRef(args?.ref);
+  const id = cleanArgId(args?.id || parsed.id);
+  const slug = cleanSlug(args?.slug || parsed.slug, args?.title || id);
   if (!id) {
     throw new MiruroError("not_found", ERROR_KIND.NOT_FOUND, "Invalid detail route args");
   }
-  const info = await fetchInfo(id, slug, ctx);
+  const info = await fetchInfo(args?.ref || id, slug, ctx);
+  const resolvedSlug = info.slug || parseRef(info.item?.ref).slug || slug;
   return {
     loading: false,
     errorKind: null,
     errorMessage: null,
-    item: info.item || { id, ref: `${id}::${slug}`, title: String(args?.title || id), kind: "series" },
+    slug: resolvedSlug,
+    item: info.item || { id, ref: `${id}::${resolvedSlug}`, title: String(args?.title || id), kind: "series" },
     episodes: info.episodes || [],
   };
 }
@@ -717,26 +813,50 @@ export const screenEvent = withScreenMiddleware(
     const { name, arg, value, state = {}, route = { name: "main" }, installed = {} } = payload;
 
     if (name === "open") {
-      // Opened directly onto detail route (e.g., via go.plugin + openFrom.routes)
-      if (route?.name === "detail" || (route?.args && (route.args.id || route.args.ref))) {
+      // Kino passes open.screen.args in route.params (and route.args in legacy mocks)
+      const openArgs = resolveOpenArgs(route);
+      if (route?.name === "detail" || openArgs.id || openArgs.ref) {
         try {
-          const detail = await loadDetailFromArgs(route.args || route.params || {}, ctx);
+          const detail = await loadDetailFromArgs(openArgs, ctx);
           if (route?.name !== "detail") {
             return {
-              route: { push: "detail", params: { id: detail.item.id } },
-              state: { detail },
+              route: {
+                push: "detail",
+                params: {
+                  id: detail.item.id,
+                  slug: detail.slug,
+                  ref: detail.item.ref,
+                },
+              },
+              state: { detail, cfExpired: false },
             };
           }
-          return { state: { detail } };
+          return { state: { detail, cfExpired: false } };
         } catch (err) {
           const kind = err instanceof MiruroError ? err.kind : ERROR_KIND.INTERNAL;
           const kinoCode = err instanceof MiruroError ? err.kinoCode : "unavailable";
+          const isCf = kind === ERROR_KIND.CLOUDFLARE_CHALLENGE;
+          const fallbackPush =
+            route?.name !== "detail" && openArgs.id
+              ? {
+                  route: {
+                    push: "detail",
+                    params: {
+                      id: cleanArgId(openArgs.id),
+                      ...(openArgs.slug ? { slug: String(openArgs.slug).slice(0, 128) } : {}),
+                    },
+                  },
+                }
+              : {};
           return {
+            ...fallbackPush,
             state: {
+              ...(isCf ? { cfExpired: true } : {}),
               detail: {
                 loading: false,
                 errorKind: kind,
                 errorMessage: buildUserMessage(kind, kinoCode),
+                slug: openArgs.slug || null,
                 item: null,
                 episodes: [],
               },
@@ -752,6 +872,7 @@ export const screenEvent = withScreenMiddleware(
           tab: state.tab || "home",
           category,
           loading: false,
+          cfExpired: false,
           errorKind: null,
           errorMessage: null,
           items: { ...(state.items || {}), [category]: items },
@@ -765,15 +886,30 @@ export const screenEvent = withScreenMiddleware(
     }
 
     if (name === "selectCategory" || name === "retry") {
-      const category = name === "selectCategory" && (value === "discover" || value === "schedule" || value === "trending")
-        ? value
-        : state.category || "trending";
+      const category =
+        name === "selectCategory" && (value === "discover" || value === "schedule" || value === "trending")
+          ? value
+          : state.category || "trending";
 
       if (route?.name === "detail") {
-        const currentId = state.detail?.item?.id || route?.args?.id || route?.params?.id;
+        const openArgs = resolveOpenArgs(route);
+        const currentId = state.detail?.item?.id || openArgs.id || parseRef(openArgs.ref).id;
+        const currentSlug =
+          state.detail?.slug ||
+          parseRef(state.detail?.item?.ref).slug ||
+          openArgs.slug ||
+          parseRef(openArgs.ref).slug;
         if (currentId) {
-          const detail = await loadDetailFromArgs({ id: currentId, slug: state.detail?.item?.title }, ctx);
-          return { state: { detail } };
+          const detail = await loadDetailFromArgs(
+            {
+              id: currentId,
+              slug: currentSlug,
+              ref: state.detail?.item?.ref || openArgs.ref,
+              title: state.detail?.item?.title,
+            },
+            ctx,
+          );
+          return { state: { detail, cfExpired: false } };
         }
       }
 
@@ -782,6 +918,7 @@ export const screenEvent = withScreenMiddleware(
         state: {
           category,
           loading: false,
+          cfExpired: false,
           errorKind: null,
           errorMessage: null,
           items: { ...(state.items || {}), [category]: items },
@@ -793,12 +930,37 @@ export const screenEvent = withScreenMiddleware(
       const detailArgs = typeof arg === "string" ? { ref: arg } : arg || {};
       const detail = await loadDetailFromArgs(detailArgs, ctx);
       return {
-        route: { push: "detail", params: { id: detail.item.id } },
-        state: { detail },
+        route: {
+          push: "detail",
+          params: {
+            id: detail.item.id,
+            slug: detail.slug,
+            ref: detail.item.ref,
+          },
+        },
+        state: { detail, cfExpired: false },
       };
     }
 
     if (name === "back") {
+      const category = state.category || "trending";
+      if (!Array.isArray(state.items?.[category]) || state.items[category].length === 0) {
+        try {
+          const items = await loadCategoryData(category, ctx);
+          return {
+            route: { pop: true },
+            state: {
+              loading: false,
+              cfExpired: false,
+              errorKind: null,
+              errorMessage: null,
+              items: { ...(state.items || {}), [category]: items },
+            },
+          };
+        } catch {
+          return { route: { pop: true } };
+        }
+      }
       return { route: { pop: true } };
     }
 
@@ -815,10 +977,7 @@ export const screenEvent = withScreenMiddleware(
     }
 
     if (name === "runSearch") {
-      const rawInput =
-        typeof value === "string"
-          ? value
-          : state.inputs?.searchBox || "";
+      const rawInput = typeof value === "string" ? value : state.inputs?.searchBox || "";
       const q = String(rawInput || "").trim().slice(0, 200);
       if (!q) {
         return {
@@ -832,6 +991,7 @@ export const screenEvent = withScreenMiddleware(
             tab: "search",
             searchQuery: q,
             searching: false,
+            cfExpired: false,
             searchErrorKind: null,
             searchErrorMessage: null,
             searchResults: res.items,
@@ -845,6 +1005,7 @@ export const screenEvent = withScreenMiddleware(
             tab: "search",
             searchQuery: q,
             searching: false,
+            ...(kind === ERROR_KIND.CLOUDFLARE_CHALLENGE ? { cfExpired: true } : {}),
             searchErrorKind: kind,
             searchErrorMessage: buildUserMessage(kind, kinoCode),
           },
@@ -854,20 +1015,69 @@ export const screenEvent = withScreenMiddleware(
 
     if (name === "verifySession") {
       const outcome = await runVerifySession("screen");
+      const manualUaCleared =
+        outcome.ok && outcome.clearManualUa ? { config: { userAgent: "" } } : {};
       return {
         toast: outcome.message,
-        ...(outcome.ok ? { state: { errorKind: null, errorMessage: null } } : {}),
+        ...manualUaCleared,
+        ...(outcome.ok
+          ? {
+              state: {
+                cfExpired: false,
+                errorKind: null,
+                errorMessage: null,
+                searchErrorKind: null,
+                searchErrorMessage: null,
+              },
+            }
+          : {}),
       };
     }
 
     if (name === "sessionVerified") {
+      markSessionExpired(false);
+      const clearManualConfig = (() => {
+        try {
+          if (typeof kino !== "undefined" && kino.config && String(kino.config.get("userAgent") || "").trim()) {
+            return { config: { userAgent: "" } };
+          }
+        } catch {
+          // Ignore
+        }
+        return {};
+      })();
+
+      if (route?.name === "detail") {
+        const openArgs = resolveOpenArgs(route);
+        const currentId = state.detail?.item?.id || openArgs.id;
+        if (currentId) {
+          const detail = await loadDetailFromArgs(
+            {
+              id: currentId,
+              slug: state.detail?.slug || openArgs.slug,
+              ref: state.detail?.item?.ref || openArgs.ref,
+            },
+            ctx,
+          );
+          return {
+            ...clearManualConfig,
+            state: { detail, cfExpired: false },
+            toast: isEnglish() ? "Session saved. Title updated." : "Sesión guardada. Ficha actualizada.",
+          };
+        }
+      }
+
       const category = state.category || "trending";
       const items = await loadCategoryData(category, ctx);
       return {
+        ...clearManualConfig,
         state: {
           loading: false,
+          cfExpired: false,
           errorKind: null,
           errorMessage: null,
+          searchErrorKind: null,
+          searchErrorMessage: null,
           items: { ...(state.items || {}), [category]: items },
         },
         toast: isEnglish() ? "Session saved. Catalog updated." : "Sesión guardada. Catálogo actualizado.",
@@ -894,13 +1104,16 @@ export const screenEvent = withScreenMiddleware(
     return null;
   },
   (_err, info, payload) => {
+    const isCf = info.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE;
     if (payload?.route?.name === "detail") {
       return {
         state: {
+          ...(isCf ? { cfExpired: true } : {}),
           detail: {
             loading: false,
             errorKind: info.kind,
             errorMessage: info.message,
+            slug: payload?.state?.detail?.slug || null,
             item: payload?.state?.detail?.item || null,
             episodes: payload?.state?.detail?.episodes || [],
           },
@@ -910,6 +1123,7 @@ export const screenEvent = withScreenMiddleware(
     return {
       state: {
         loading: false,
+        ...(isCf ? { cfExpired: true } : {}),
         errorKind: info.kind,
         errorMessage: info.message,
       },

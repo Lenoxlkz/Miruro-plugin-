@@ -47,7 +47,15 @@ async function createOfflineEnv(cfBlocked = false) {
   const harness = createKino(manifest, {
     fetchImpl,
     config: { audioPref: "sub", cfCookie: "", userAgent: "" },
-    visualBrowser: async () => ({ status: "done", cookies: { cf_clearance: "demo_token" } }),
+    visualBrowser: async () => ({
+      status: "done",
+      cookies: {
+        cf_clearance: "demo_cf_token",
+        __cf_bm: "demo_bm_token",
+        "XSRF-TOKEN": "demo_xsrf_token",
+        miruro_session: "demo_session_token",
+      },
+    }),
     protocol: {
       installed: {
         "kinotvapp/kino-social": { name: "Kino Social", doors: ["wall"] },

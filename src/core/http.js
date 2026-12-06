@@ -1,14 +1,94 @@
-// Centralized HTTP middleware over kino.fetch with Cloudflare detection,
-// retry logic (via kino.sleep), JSON parsing, and runtime contract validation.
+// Centralized HTTP middleware over kino.fetch with Cloudflare 403 fast-fail,
+// automatic 429/503 retries (via kino.sleep), host-scoped headers (no Origin on GET),
+// split cookie assembly (up to 1,500 chars), and JSON shape validation.
 
 import { logger } from "./logger.js";
 import { MiruroError, ERROR_KIND } from "./errors.js";
 
 export const BASE_URL = "https://miruro.cx";
-const DEFAULT_UA =
-  "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
+export const BROWSER_USER_AGENT =
+  "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36";
 
-const RETRYABLE_STATUSES = new Set([502, 503, 504]);
+const RETRYABLE_STATUSES = new Set([429, 502, 503, 504]);
+const MAX_SLEEP_MS = 3500;
+export const SESSION_EXPIRED_STORAGE_KEY = "miruro_session_expired";
+
+export function isMiruroHost(urlOrHost) {
+  const raw = String(urlOrHost || "").trim();
+  if (!raw) return false;
+  let host = raw.toLowerCase();
+  if (raw.includes("://")) {
+    try {
+      host = new URL(raw).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+  host = host.replace(/\.+$/, "");
+  return host === "miruro.cx" || host.endsWith(".miruro.cx");
+}
+
+export function isSessionExpired() {
+  try {
+    if (typeof kino !== "undefined" && kino.storage) {
+      return kino.storage.get(SESSION_EXPIRED_STORAGE_KEY) === "1";
+    }
+  } catch {
+    // Ignore storage read failure
+  }
+  return false;
+}
+
+export function markSessionExpired(expired) {
+  try {
+    if (typeof kino !== "undefined" && kino.storage) {
+      if (expired) {
+        kino.storage.set(SESSION_EXPIRED_STORAGE_KEY, "1");
+      } else {
+        kino.storage.remove(SESSION_EXPIRED_STORAGE_KEY);
+      }
+    }
+  } catch {
+    // Ignore storage write failure
+  }
+}
+
+export function getCombinedCookie() {
+  let combined = "";
+  try {
+    if (typeof kino !== "undefined" && kino.config) {
+      const p1 = String(kino.config.get("cfCookie") || "");
+      const p2 = String(kino.config.get("cfCookie2") || "");
+      const p3 = String(kino.config.get("cfCookie3") || "");
+      // Kino visualBrowser.spill splits raw header bytes across settings; join with NO separator.
+      combined = `${p1}${p2}${p3}`.trim();
+    }
+    if (!combined && typeof kino !== "undefined" && kino.storage) {
+      const storedCookie = kino.storage.get("miruro_cf_cookie");
+      if (storedCookie) combined = String(storedCookie).trim();
+    }
+  } catch {
+    // Ignore optional storage/config failure
+  }
+  if (!combined) return "";
+  return combined.includes("=") ? combined : `cf_clearance=${combined}`;
+}
+
+export function getEffectiveUserAgent() {
+  let ua = "";
+  try {
+    if (typeof kino !== "undefined" && kino.config) {
+      ua = String(kino.config.get("userAgent") || "").trim();
+    }
+    if (!ua && typeof kino !== "undefined" && kino.storage) {
+      const storedUa = kino.storage.get("miruro_ua");
+      if (storedUa) ua = String(storedUa).trim();
+    }
+  } catch {
+    // Ignore optional config/storage failure
+  }
+  return ua || BROWSER_USER_AGENT;
+}
 
 export function validateShape(value, shape, path = "$", issues = []) {
   if (shape === null || shape === undefined) return issues;
@@ -57,34 +137,33 @@ export function validateShape(value, shape, path = "$", issues = []) {
   return issues;
 }
 
-export function getAuthHeaders() {
+export function getAuthHeaders(targetUrl = BASE_URL) {
   const headers = {
     Accept: "application/json, text/plain, */*",
-    Referer: BASE_URL + "/",
   };
-  let ua = "";
-  let cookie = "";
-  try {
-    if (typeof kino !== "undefined" && kino.config) {
-      ua = String(kino.config.get("userAgent") || "").trim();
-      const rawCookie = String(kino.config.get("cfCookie") || "").trim();
-      if (rawCookie) {
-        cookie = rawCookie.includes("=") ? rawCookie : `cf_clearance=${rawCookie}`;
-      }
-    }
-    if (!cookie && typeof kino !== "undefined" && kino.storage) {
-      const storedCookie = kino.storage.get("miruro_cf_cookie");
-      if (storedCookie) cookie = String(storedCookie);
-      if (!ua) {
-        const storedUa = kino.storage.get("miruro_ua");
-        if (storedUa) ua = String(storedUa);
-      }
-    }
-  } catch {
-    // Ignore config/storage errors when reading optional headers
+
+  if (isMiruroHost(targetUrl)) {
+    headers.Referer = `${BASE_URL}/`;
+    headers["User-Agent"] = getEffectiveUserAgent();
+    const cookie = getCombinedCookie();
+    if (cookie) headers.Cookie = cookie;
   }
-  headers["User-Agent"] = ua || DEFAULT_UA;
-  if (cookie) headers.Cookie = cookie;
+
+  return headers;
+}
+
+export function getImageHeaders(url) {
+  if (!isMiruroHost(url)) return undefined;
+  return {
+    Referer: `${BASE_URL}/`,
+    "User-Agent": getEffectiveUserAgent(),
+  };
+}
+
+function stripOriginHeaders(headers) {
+  if (!headers || typeof headers !== "object") return headers;
+  delete headers.Origin;
+  delete headers.origin;
   return headers;
 }
 
@@ -95,14 +174,33 @@ export function isCloudflareBlocked(status, headers, bodyText) {
       ? headers["cf-mitigated"].toLowerCase()
       : "";
   if (cfMitigated.includes("challenge")) return true;
-  const sample = String(bodyText || "").slice(0, 1500).toLowerCase();
+  if (status === 403) return true;
+  const sample = String(bodyText || "").slice(0, 1800).toLowerCase();
   return (
     sample.includes("attention required! | cloudflare") ||
     sample.includes("just a moment...") ||
     sample.includes("challenges.cloudflare.com") ||
     sample.includes("cf-error-details") ||
+    sample.includes("cf_chl") ||
     sample.includes("performing security verification")
   );
+}
+
+function computeRetryDelayMs(headers, attempt) {
+  const raRaw = headers && (headers["retry-after"] || headers["Retry-After"]);
+  if (typeof raRaw === "string" && raRaw.trim()) {
+    const secs = Number(raRaw.trim());
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.max(150, Math.min(MAX_SLEEP_MS, Math.round(secs * 1000)));
+    }
+    const at = Date.parse(raRaw.trim());
+    if (Number.isFinite(at)) {
+      const delta = Math.max(150, at - Date.now());
+      return Math.min(MAX_SLEEP_MS, delta);
+    }
+  }
+  const base = 350 * Math.pow(2, attempt - 1);
+  return Math.min(MAX_SLEEP_MS, base);
 }
 
 export async function httpGetJson(path, options = {}) {
@@ -111,7 +209,7 @@ export async function httpGetJson(path, options = {}) {
   const op = options.op || "http";
   const shape = options.shape || null;
   const timeoutMs = Math.max(2000, Math.min(25000, options.timeoutMs || 12000));
-  const maxAttempts = options.retries === 0 ? 1 : 2;
+  const maxAttempts = options.retries === 0 ? 1 : Math.min(4, Math.max(1, options.maxAttempts || 3));
 
   const url = path.startsWith("https://") ? path : `${BASE_URL}${path.startsWith("/") ? "" : "/"}${path}`;
   const pathOnly = (() => {
@@ -125,7 +223,7 @@ export async function httpGetJson(path, options = {}) {
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const t0 = Date.now();
-    const headers = { ...getAuthHeaders(), ...(options.headers || {}) };
+    const headers = stripOriginHeaders({ ...getAuthHeaders(url), ...(options.headers || {}) });
     let resp;
     try {
       resp = await kino.fetch(url, {
@@ -139,11 +237,15 @@ export async function httpGetJson(path, options = {}) {
       logger.warn(op, corrId, "fetch_error", { path: pathOnly, attempt, ms, code });
       lastErr = new MiruroError(
         code === "rate_limited" ? "rate_limited" : "unavailable",
-        code === "timeout" ? ERROR_KIND.TIMEOUT : code === "host_not_allowed" ? ERROR_KIND.HOST_NOT_ALLOWED : ERROR_KIND.NETWORK,
+        code === "timeout"
+          ? ERROR_KIND.TIMEOUT
+          : code === "host_not_allowed"
+            ? ERROR_KIND.HOST_NOT_ALLOWED
+            : ERROR_KIND.NETWORK,
         `fetch ${pathOnly}: ${code}`,
       );
       if (attempt < maxAttempts && code !== "host_not_allowed" && typeof kino.sleep === "function") {
-        await kino.sleep(250);
+        await kino.sleep(Math.min(MAX_SLEEP_MS, 250 * attempt));
         continue;
       }
       throw lastErr;
@@ -154,18 +256,21 @@ export async function httpGetJson(path, options = {}) {
     const text = typeof rawText === "string" ? rawText : "";
     const respHeaders = resp.headers || {};
 
-    if (isCloudflareBlocked(resp.status, respHeaders, text)) {
-      logger.warn(op, corrId, "cloudflare_blocked", { path: pathOnly, status: resp.status, ms });
+    // Immediate Cloudflare 403 / mitigated challenge detection without wasting retries
+    if (resp.status === 403 || isCloudflareBlocked(resp.status, respHeaders, text)) {
+      markSessionExpired(true);
+      logger.warn(op, corrId, "cloudflare_blocked", {
+        path: pathOnly,
+        status: resp.status,
+        attempt,
+        ms,
+      });
       throw new MiruroError(
         "auth_required",
         ERROR_KIND.CLOUDFLARE_CHALLENGE,
         `Cloudflare challenge on ${pathOnly} (${resp.status})`,
+        { status: resp.status },
       );
-    }
-
-    if (resp.status === 429) {
-      logger.warn(op, corrId, "rate_limited", { path: pathOnly, ms });
-      throw new MiruroError("rate_limited", ERROR_KIND.RATE_LIMITED, `HTTP 429 on ${pathOnly}`, { status: 429 });
     }
 
     if (resp.status === 404) {
@@ -174,16 +279,36 @@ export async function httpGetJson(path, options = {}) {
     }
 
     if (!resp.ok) {
-      logger.warn(op, corrId, "http_error", { path: pathOnly, status: resp.status, attempt, ms });
-      lastErr = new MiruroError("unavailable", ERROR_KIND.HTTP_ERROR, `HTTP ${resp.status} on ${pathOnly}`, {
+      const isRateLimited = resp.status === 429;
+      logger.warn(op, corrId, isRateLimited ? "rate_limited" : "http_error", {
+        path: pathOnly,
         status: resp.status,
+        attempt,
+        ms,
       });
+      lastErr = new MiruroError(
+        isRateLimited ? "rate_limited" : "unavailable",
+        isRateLimited ? ERROR_KIND.RATE_LIMITED : ERROR_KIND.HTTP_ERROR,
+        `HTTP ${resp.status} on ${pathOnly}`,
+        { status: resp.status, retryable: RETRYABLE_STATUSES.has(resp.status) },
+      );
+
       if (RETRYABLE_STATUSES.has(resp.status) && attempt < maxAttempts && typeof kino.sleep === "function") {
-        await kino.sleep(300);
+        const waitMs = computeRetryDelayMs(respHeaders, attempt);
+        logger.info(op, corrId, "http_retry_wait", {
+          path: pathOnly,
+          status: resp.status,
+          attempt,
+          waitMs,
+        });
+        await kino.sleep(waitMs);
         continue;
       }
       throw lastErr;
     }
+
+    // Successful HTTP response clears any previous Cloudflare expiry flag
+    markSessionExpired(false);
 
     if (!text) {
       return null;
@@ -192,7 +317,7 @@ export async function httpGetJson(path, options = {}) {
     let data;
     try {
       data = typeof resp.json === "function" ? await resp.json() : JSON.parse(text);
-    } catch (parseErr) {
+    } catch {
       logger.error(op, corrId, "json_parse_error", { path: pathOnly, ms });
       throw new MiruroError("unavailable", ERROR_KIND.PARSE_ERROR, `Invalid JSON from ${pathOnly}`);
     }

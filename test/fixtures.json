@@ -217,5 +217,22 @@
     "status": "ready",
     "progress_percent": null,
     "available": true
+  },
+  "watchRedirectData": {
+    "type": "redirect",
+    "location": "/watch/vtupV7d-fI4muvuKv11-3-_mTsTFvLjA/black-clover-season-2-tv"
+  },
+  "tolerantSearchBrowse": {
+    "data": [
+      {
+        "id": "QKwpHmBDzrKNxymyVFkhmyJaB14Ohzw2",
+        "title": {
+          "romaji": "Tensei shitara Slime Datta Ken"
+        },
+        "format": "TV"
+      }
+    ],
+    "next_cursor": null,
+    "has_more": null
   }
 }

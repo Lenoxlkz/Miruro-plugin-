@@ -3,8 +3,8 @@
 // src/core/logger.js
 var MAX_MSG_CHARS = 280;
 var MAX_RING_ENTRIES = 40;
-var SENSITIVE_KEY_RE = /cookie|token|secret|pass|auth|clearance|session|query|q$/i;
-var SENSITIVE_VAL_RE = /(cf_clearance|bearer|cookie|sessionid)=?[^\s;]{6,}/gi;
+var SENSITIVE_KEY_RE = /cookie|token|secret|pass|auth|clearance|session|xsrf|cf_bm|query|q$/i;
+var SENSITIVE_VAL_RE = /(cf_clearance|__cf_bm|XSRF-TOKEN|miruro_session|bearer|cookie|sessionid)=?[^\s;]{4,}/gi;
 var seq = 0;
 var ringBuffer = [];
 function nextCorrelationId(op) {
@@ -321,8 +321,77 @@ function withSettingsMiddleware(opName, handler, fallbackValue = null) {
 
 // src/core/http.js
 var BASE_URL = "https://miruro.cx";
-var DEFAULT_UA = "Mozilla/5.0 (Linux; Android 14; Pixel 8) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36";
-var RETRYABLE_STATUSES = /* @__PURE__ */ new Set([502, 503, 504]);
+var BROWSER_USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36";
+var RETRYABLE_STATUSES = /* @__PURE__ */ new Set([429, 502, 503, 504]);
+var MAX_SLEEP_MS = 3500;
+var SESSION_EXPIRED_STORAGE_KEY = "miruro_session_expired";
+function isMiruroHost(urlOrHost) {
+  const raw = String(urlOrHost || "").trim();
+  if (!raw) return false;
+  let host = raw.toLowerCase();
+  if (raw.includes("://")) {
+    try {
+      host = new URL(raw).hostname.toLowerCase();
+    } catch {
+      return false;
+    }
+  }
+  host = host.replace(/\.+$/, "");
+  return host === "miruro.cx" || host.endsWith(".miruro.cx");
+}
+function isSessionExpired() {
+  try {
+    if (typeof kino !== "undefined" && kino.storage) {
+      return kino.storage.get(SESSION_EXPIRED_STORAGE_KEY) === "1";
+    }
+  } catch {
+  }
+  return false;
+}
+function markSessionExpired(expired) {
+  try {
+    if (typeof kino !== "undefined" && kino.storage) {
+      if (expired) {
+        kino.storage.set(SESSION_EXPIRED_STORAGE_KEY, "1");
+      } else {
+        kino.storage.remove(SESSION_EXPIRED_STORAGE_KEY);
+      }
+    }
+  } catch {
+  }
+}
+function getCombinedCookie() {
+  let combined = "";
+  try {
+    if (typeof kino !== "undefined" && kino.config) {
+      const p1 = String(kino.config.get("cfCookie") || "");
+      const p2 = String(kino.config.get("cfCookie2") || "");
+      const p3 = String(kino.config.get("cfCookie3") || "");
+      combined = `${p1}${p2}${p3}`.trim();
+    }
+    if (!combined && typeof kino !== "undefined" && kino.storage) {
+      const storedCookie = kino.storage.get("miruro_cf_cookie");
+      if (storedCookie) combined = String(storedCookie).trim();
+    }
+  } catch {
+  }
+  if (!combined) return "";
+  return combined.includes("=") ? combined : `cf_clearance=${combined}`;
+}
+function getEffectiveUserAgent() {
+  let ua = "";
+  try {
+    if (typeof kino !== "undefined" && kino.config) {
+      ua = String(kino.config.get("userAgent") || "").trim();
+    }
+    if (!ua && typeof kino !== "undefined" && kino.storage) {
+      const storedUa = kino.storage.get("miruro_ua");
+      if (storedUa) ua = String(storedUa).trim();
+    }
+  } catch {
+  }
+  return ua || BROWSER_USER_AGENT;
+}
 function validateShape(value, shape, path = "$", issues = []) {
   if (shape === null || shape === void 0) return issues;
   if (Array.isArray(shape)) {
@@ -369,41 +438,54 @@ function validateShape(value, shape, path = "$", issues = []) {
   }
   return issues;
 }
-function getAuthHeaders() {
+function getAuthHeaders(targetUrl = BASE_URL) {
   const headers = {
-    Accept: "application/json, text/plain, */*",
-    Referer: BASE_URL + "/"
+    Accept: "application/json, text/plain, */*"
   };
-  let ua = "";
-  let cookie = "";
-  try {
-    if (typeof kino !== "undefined" && kino.config) {
-      ua = String(kino.config.get("userAgent") || "").trim();
-      const rawCookie = String(kino.config.get("cfCookie") || "").trim();
-      if (rawCookie) {
-        cookie = rawCookie.includes("=") ? rawCookie : `cf_clearance=${rawCookie}`;
-      }
-    }
-    if (!cookie && typeof kino !== "undefined" && kino.storage) {
-      const storedCookie = kino.storage.get("miruro_cf_cookie");
-      if (storedCookie) cookie = String(storedCookie);
-      if (!ua) {
-        const storedUa = kino.storage.get("miruro_ua");
-        if (storedUa) ua = String(storedUa);
-      }
-    }
-  } catch {
+  if (isMiruroHost(targetUrl)) {
+    headers.Referer = `${BASE_URL}/`;
+    headers["User-Agent"] = getEffectiveUserAgent();
+    const cookie = getCombinedCookie();
+    if (cookie) headers.Cookie = cookie;
   }
-  headers["User-Agent"] = ua || DEFAULT_UA;
-  if (cookie) headers.Cookie = cookie;
+  return headers;
+}
+function getImageHeaders(url) {
+  if (!isMiruroHost(url)) return void 0;
+  return {
+    Referer: `${BASE_URL}/`,
+    "User-Agent": getEffectiveUserAgent()
+  };
+}
+function stripOriginHeaders(headers) {
+  if (!headers || typeof headers !== "object") return headers;
+  delete headers.Origin;
+  delete headers.origin;
   return headers;
 }
 function isCloudflareBlocked(status, headers, bodyText) {
   if (status !== 403 && status !== 503 && status !== 429) return false;
   const cfMitigated = headers && typeof headers["cf-mitigated"] === "string" ? headers["cf-mitigated"].toLowerCase() : "";
   if (cfMitigated.includes("challenge")) return true;
-  const sample = String(bodyText || "").slice(0, 1500).toLowerCase();
-  return sample.includes("attention required! | cloudflare") || sample.includes("just a moment...") || sample.includes("challenges.cloudflare.com") || sample.includes("cf-error-details") || sample.includes("performing security verification");
+  if (status === 403) return true;
+  const sample = String(bodyText || "").slice(0, 1800).toLowerCase();
+  return sample.includes("attention required! | cloudflare") || sample.includes("just a moment...") || sample.includes("challenges.cloudflare.com") || sample.includes("cf-error-details") || sample.includes("cf_chl") || sample.includes("performing security verification");
+}
+function computeRetryDelayMs(headers, attempt) {
+  const raRaw = headers && (headers["retry-after"] || headers["Retry-After"]);
+  if (typeof raRaw === "string" && raRaw.trim()) {
+    const secs = Number(raRaw.trim());
+    if (Number.isFinite(secs) && secs >= 0) {
+      return Math.max(150, Math.min(MAX_SLEEP_MS, Math.round(secs * 1e3)));
+    }
+    const at = Date.parse(raRaw.trim());
+    if (Number.isFinite(at)) {
+      const delta = Math.max(150, at - Date.now());
+      return Math.min(MAX_SLEEP_MS, delta);
+    }
+  }
+  const base = 350 * Math.pow(2, attempt - 1);
+  return Math.min(MAX_SLEEP_MS, base);
 }
 async function httpGetJson(path, options = {}) {
   await null;
@@ -411,7 +493,7 @@ async function httpGetJson(path, options = {}) {
   const op = options.op || "http";
   const shape = options.shape || null;
   const timeoutMs = Math.max(2e3, Math.min(25e3, options.timeoutMs || 12e3));
-  const maxAttempts = options.retries === 0 ? 1 : 2;
+  const maxAttempts = options.retries === 0 ? 1 : Math.min(4, Math.max(1, options.maxAttempts || 3));
   const url = path.startsWith("https://") ? path : `${BASE_URL}${path.startsWith("/") ? "" : "/"}${path}`;
   const pathOnly = (() => {
     try {
@@ -423,7 +505,7 @@ async function httpGetJson(path, options = {}) {
   let lastErr = null;
   for (let attempt = 1; attempt <= maxAttempts; attempt++) {
     const t0 = Date.now();
-    const headers = { ...getAuthHeaders(), ...options.headers || {} };
+    const headers = stripOriginHeaders({ ...getAuthHeaders(url), ...options.headers || {} });
     let resp;
     try {
       resp = await kino.fetch(url, {
@@ -441,7 +523,7 @@ async function httpGetJson(path, options = {}) {
         `fetch ${pathOnly}: ${code}`
       );
       if (attempt < maxAttempts && code !== "host_not_allowed" && typeof kino.sleep === "function") {
-        await kino.sleep(250);
+        await kino.sleep(Math.min(MAX_SLEEP_MS, 250 * attempt));
         continue;
       }
       throw lastErr;
@@ -450,40 +532,60 @@ async function httpGetJson(path, options = {}) {
     const rawText = typeof resp.text === "function" ? await resp.text() : resp.text;
     const text = typeof rawText === "string" ? rawText : "";
     const respHeaders = resp.headers || {};
-    if (isCloudflareBlocked(resp.status, respHeaders, text)) {
-      logger.warn(op, corrId, "cloudflare_blocked", { path: pathOnly, status: resp.status, ms });
+    if (resp.status === 403 || isCloudflareBlocked(resp.status, respHeaders, text)) {
+      markSessionExpired(true);
+      logger.warn(op, corrId, "cloudflare_blocked", {
+        path: pathOnly,
+        status: resp.status,
+        attempt,
+        ms
+      });
       throw new MiruroError(
         "auth_required",
         ERROR_KIND.CLOUDFLARE_CHALLENGE,
-        `Cloudflare challenge on ${pathOnly} (${resp.status})`
+        `Cloudflare challenge on ${pathOnly} (${resp.status})`,
+        { status: resp.status }
       );
-    }
-    if (resp.status === 429) {
-      logger.warn(op, corrId, "rate_limited", { path: pathOnly, ms });
-      throw new MiruroError("rate_limited", ERROR_KIND.RATE_LIMITED, `HTTP 429 on ${pathOnly}`, { status: 429 });
     }
     if (resp.status === 404) {
       logger.warn(op, corrId, "not_found", { path: pathOnly, ms });
       throw new MiruroError("not_found", ERROR_KIND.NOT_FOUND, `HTTP 404 on ${pathOnly}`, { status: 404 });
     }
     if (!resp.ok) {
-      logger.warn(op, corrId, "http_error", { path: pathOnly, status: resp.status, attempt, ms });
-      lastErr = new MiruroError("unavailable", ERROR_KIND.HTTP_ERROR, `HTTP ${resp.status} on ${pathOnly}`, {
-        status: resp.status
+      const isRateLimited = resp.status === 429;
+      logger.warn(op, corrId, isRateLimited ? "rate_limited" : "http_error", {
+        path: pathOnly,
+        status: resp.status,
+        attempt,
+        ms
       });
+      lastErr = new MiruroError(
+        isRateLimited ? "rate_limited" : "unavailable",
+        isRateLimited ? ERROR_KIND.RATE_LIMITED : ERROR_KIND.HTTP_ERROR,
+        `HTTP ${resp.status} on ${pathOnly}`,
+        { status: resp.status, retryable: RETRYABLE_STATUSES.has(resp.status) }
+      );
       if (RETRYABLE_STATUSES.has(resp.status) && attempt < maxAttempts && typeof kino.sleep === "function") {
-        await kino.sleep(300);
+        const waitMs = computeRetryDelayMs(respHeaders, attempt);
+        logger.info(op, corrId, "http_retry_wait", {
+          path: pathOnly,
+          status: resp.status,
+          attempt,
+          waitMs
+        });
+        await kino.sleep(waitMs);
         continue;
       }
       throw lastErr;
     }
+    markSessionExpired(false);
     if (!text) {
       return null;
     }
     let data;
     try {
       data = typeof resp.json === "function" ? await resp.json() : JSON.parse(text);
-    } catch (parseErr) {
+    } catch {
       logger.error(op, corrId, "json_parse_error", { path: pathOnly, ms });
       throw new MiruroError("unavailable", ERROR_KIND.PARSE_ERROR, `Invalid JSON from ${pathOnly}`);
     }
@@ -624,19 +726,8 @@ var CACHE_INDEX_KEY = "miruro_cache_index";
 var SHAPE_SEARCH_BROWSE = {
   data: {
     __array: {
-      id: "string",
-      title: {
-        romaji: "string",
-        english: { __opt: "string", __nullable: true },
-        native: { __opt: "string", __nullable: true }
-      },
-      format: { __opt: "string", __nullable: true },
-      status: { __opt: "string", __nullable: true },
-      episode_count: { __opt: "number", __nullable: true },
-      season_year: { __opt: "number", __nullable: true },
-      average_score: { __opt: "number", __nullable: true },
-      is_adult: { __opt: "boolean", __nullable: true },
-      cover_url: { __opt: "string", __nullable: true }
+      id: ["string", "number"],
+      title: { __opt: ["string", "object"], __nullable: true }
     }
   },
   next_cursor: { __opt: "string", __nullable: true },
@@ -645,11 +736,24 @@ var SHAPE_SEARCH_BROWSE = {
 var SHAPE_SVELTEKIT_DATA = {
   type: "string"
 };
+var SHAPE_WATCH_ENVELOPE = {
+  type: "string"
+};
 var SHAPE_SOURCE_STATUS = {
   status: "string",
   progress_percent: { __opt: "number", __nullable: true },
   available: "boolean"
 };
+function getPreferredAudio() {
+  try {
+    if (typeof kino !== "undefined" && kino.config) {
+      const pref = String(kino.config.get("audioPref") || "").toLowerCase();
+      if (pref === "dub") return "dub";
+    }
+  } catch {
+  }
+  return "sub";
+}
 function sanitizeId(raw) {
   const s = String(raw || "").trim().replace(/[^A-Za-z0-9._~-]/g, "_");
   return s.slice(0, 128) || "item";
@@ -657,6 +761,15 @@ function sanitizeId(raw) {
 function slugifyTitle(text) {
   const s = String(text || "").toLowerCase().normalize("NFKD").replace(/[\u0300-\u036f]/g, "").replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "");
   return s || "anime";
+}
+function cleanSlug(rawSlug, fallbackTitle) {
+  if (typeof rawSlug === "string") {
+    const trimmed = rawSlug.trim().toLowerCase().replace(/^\/+|\/+$/g, "");
+    if (/^[a-z0-9][a-z0-9._~-]{0,127}$/.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return slugifyTitle(fallbackTitle);
 }
 function stripHtml(html) {
   if (typeof html !== "string") return "";
@@ -669,23 +782,40 @@ function pickHttpsUrl(url) {
 }
 function encodeItemRef(id, slug) {
   const cleanId = sanitizeId(id);
-  const cleanSlug = slugifyTitle(slug || cleanId);
-  return `${cleanId}::${cleanSlug}`;
+  const safeSlug = cleanSlug(slug, cleanId);
+  return `${cleanId}::${safeSlug}`;
 }
 function encodeEpisodeRef(id, slug, epNumber, audio) {
   const cleanId = sanitizeId(id);
-  const cleanSlug = slugifyTitle(slug || cleanId);
-  const ep = Number(epNumber) || 1;
+  const safeSlug = cleanSlug(slug, cleanId);
+  const ep = Math.max(1, Math.floor(Number(epNumber) || 1));
   const track = audio === "dub" ? "dub" : "sub";
-  return `${cleanId}::${cleanSlug}::${ep}::${track}`;
+  return `${cleanId}::${safeSlug}::${ep}::${track}`;
 }
 function parseRef(ref) {
   const raw = String(ref || "").trim();
   if (!raw) return { id: "", slug: "anime", ep: null, audio: null };
+  if (raw.startsWith("/info/") || raw.startsWith("/watch/")) {
+    const segs = raw.split("?")[0].split("/").filter(Boolean);
+    const id = sanitizeId(segs[1] || "");
+    const slug = cleanSlug(segs[2] || "", id);
+    let ep = null;
+    let audio = null;
+    if (raw.includes("?")) {
+      try {
+        const sp = new URLSearchParams(raw.slice(raw.indexOf("?") + 1));
+        if (sp.get("ep")) ep = Math.max(1, parseInt(sp.get("ep"), 10) || 1);
+        if (sp.get("audio") === "dub") audio = "dub";
+        else if (sp.get("audio") === "sub") audio = "sub";
+      } catch {
+      }
+    }
+    return { id: id === "item" ? "" : id, slug, ep, audio };
+  }
   const parts = raw.split("::");
   return {
-    id: sanitizeId(parts[0] || ""),
-    slug: parts[1] ? slugifyTitle(parts[1]) : "anime",
+    id: parts[0] ? sanitizeId(parts[0]) : "",
+    slug: parts[1] ? cleanSlug(parts[1], parts[0]) : "anime",
     ep: parts[2] ? Math.max(1, parseInt(parts[2], 10) || 1) : null,
     audio: parts[3] === "dub" ? "dub" : parts[3] === "sub" ? "sub" : null
   };
@@ -706,14 +836,21 @@ function extractFirstImdb(arr) {
   }
   return "";
 }
+function extractSlugFromUrlField(raw) {
+  const candidate = raw?.url || raw?.href || raw?.path;
+  if (typeof candidate !== "string") return "";
+  const m = candidate.match(/\/(?:info|watch)\/[^/]+\/([^/?#]+)/i);
+  return m ? decodeURIComponent(m[1]) : "";
+}
 function normalizeAnimeItem(raw, extra = {}) {
   if (!raw || typeof raw !== "object") return null;
-  const id = sanitizeId(raw.id || raw.animeId || raw.slug || "");
-  if (!id || id === "item") return null;
+  const rawId = raw.id ?? raw.animeId ?? raw.slug ?? "";
+  const id = sanitizeId(rawId);
+  if (!rawId || !id || id === "item") return null;
   const titleObj = raw.title && typeof raw.title === "object" ? raw.title : null;
   const titleStr = (titleObj ? titleObj.english || titleObj.romaji || titleObj.native : typeof raw.title === "string" ? raw.title : raw.name) || id;
   const romaji = titleObj?.romaji || titleStr;
-  const slug = String(raw.slug || slugifyTitle(romaji));
+  const slug = cleanSlug(raw.slug || extractSlugFromUrlField(raw), romaji);
   const format = String(raw.format || "TV").toUpperCase();
   const kind = format === "MOVIE" ? "movie" : "series";
   const ext = raw.external_ids && typeof raw.external_ids === "object" ? raw.external_ids : {};
@@ -732,8 +869,9 @@ function normalizeAnimeItem(raw, extra = {}) {
   if (raw.episode_counts?.dub) badges.push(`DUB ${raw.episode_counts.dub}`);
   const genres = Array.isArray(raw.genres) ? raw.genres.map((g) => typeof g === "string" ? g : g?.name || "").filter(Boolean).slice(0, 6) : [];
   const overview = stripHtml(raw.description || raw.overview || "").slice(0, 1200);
-  const poster = pickHttpsUrl(raw.cover_url || raw.poster || raw.image);
+  const poster = pickHttpsUrl(raw.cover_url || raw.poster || raw.image || raw.coverImage?.large);
   const backdrop = pickHttpsUrl(raw.banner_url || raw.background_url || raw.backdrop || poster);
+  const posterHeaders = poster ? getImageHeaders(poster) : void 0;
   const item = {
     id,
     ref: encodeItemRef(id, slug),
@@ -742,6 +880,7 @@ function normalizeAnimeItem(raw, extra = {}) {
     ...year ? { year } : {},
     ...poster ? { poster } : {},
     ...backdrop ? { backdrop } : {},
+    ...posterHeaders ? { headers: posterHeaders } : {},
     ...overview ? { overview } : {},
     ...genres.length ? { genres } : {},
     ...rating !== null ? { rating } : {},
@@ -810,7 +949,9 @@ function clearMiruroCache() {
 }
 function looksLikeAnimeEntry(x) {
   if (!x || typeof x !== "object" || Array.isArray(x)) return false;
-  return typeof x.id === "string" && (typeof x.title === "string" || x.title && typeof x.title === "object") && (typeof x.cover_url === "string" || typeof x.poster === "string" || typeof x.format === "string" || typeof x.episode_count === "number");
+  const hasId = typeof x.id === "string" && x.id.trim().length > 0 || typeof x.id === "number" && x.id > 0;
+  if (!hasId) return false;
+  return (typeof x.title === "string" || x.title && typeof x.title === "object" || typeof x.name === "string") && (typeof x.cover_url === "string" || typeof x.poster === "string" || typeof x.image === "string" || typeof x.format === "string" || typeof x.episode_count === "number" || x.episode_counts && typeof x.episode_counts === "object" || typeof x.season_year === "number" || typeof x.description === "string");
 }
 function extractAnimeListFromNodes(mergedOrNodes, limit = 40) {
   const out = [];
@@ -868,29 +1009,75 @@ async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor = "" } 
     next: data?.has_more && data?.next_cursor ? String(data.next_cursor) : null
   };
 }
-async function fetchSvelteKitPage(path, ctx = {}, followRedirect = true) {
+function buildSvelteKitRedirectPath(loc, prevPath) {
+  let targetPath = String(loc || "").trim();
+  if (targetPath.startsWith("https://miruro.cx/")) {
+    targetPath = targetPath.slice("https://miruro.cx".length);
+  } else if (targetPath.startsWith("https://")) {
+    try {
+      const u = new URL(targetPath);
+      if (u.hostname === "miruro.cx" || u.hostname.endsWith(".miruro.cx")) {
+        targetPath = `${u.pathname}${u.search}`;
+      } else {
+        return null;
+      }
+    } catch {
+      return null;
+    }
+  } else if (!targetPath.startsWith("/")) {
+    return null;
+  }
+  const qIdx = targetPath.indexOf("?");
+  const rawPathname = qIdx >= 0 ? targetPath.slice(0, qIdx) : targetPath;
+  const cleanTarget = rawPathname.replace(/\/__data\.json$/, "").replace(/\/+$/, "");
+  const nextParams = new URLSearchParams(qIdx >= 0 ? targetPath.slice(qIdx + 1) : "");
+  if (typeof prevPath === "string" && prevPath.includes("?")) {
+    const prevParams = new URLSearchParams(prevPath.slice(prevPath.indexOf("?") + 1));
+    if (prevParams.get("ep") && !nextParams.get("ep")) {
+      nextParams.set("ep", prevParams.get("ep"));
+    }
+    if (prevParams.get("audio") && !nextParams.get("audio")) {
+      nextParams.set("audio", prevParams.get("audio"));
+    }
+  }
+  if (!nextParams.has("x-sveltekit-invalidated")) {
+    nextParams.set("x-sveltekit-invalidated", "01");
+  }
+  const prefix = cleanTarget || "";
+  return `${prefix}/__data.json?${nextParams.toString()}`;
+}
+async function fetchSvelteKitPage(path, ctx = {}, maxRedirects = 3, seenPaths = null) {
   await null;
+  const visited = seenPaths instanceof Set ? seenPaths : /* @__PURE__ */ new Set();
+  visited.add(path);
   const raw = await httpGetJson(path, {
     op: ctx.op || "sveltekit",
     corrId: ctx.corrId,
-    shape: SHAPE_SVELTEKIT_DATA
+    shape: ctx.strict ? SHAPE_WATCH_ENVELOPE : SHAPE_SVELTEKIT_DATA
   });
   const decoded = decodeSvelteKitData(raw);
-  if (decoded.redirect && followRedirect) {
-    const loc = decoded.redirect;
-    let targetPath = loc;
-    if (loc.startsWith("https://miruro.cx/")) {
-      targetPath = loc.slice("https://miruro.cx".length);
-    } else if (!loc.startsWith("/")) {
-      return decoded;
+  if (decoded.redirect && maxRedirects > 0) {
+    const nextPath = buildSvelteKitRedirectPath(decoded.redirect, path);
+    if (nextPath && !visited.has(nextPath)) {
+      logger.info(ctx.op || "sveltekit", ctx.corrId || "-", "follow_redirect", {
+        to: nextPath.split("?")[0]
+      });
+      return fetchSvelteKitPage(nextPath, ctx, maxRedirects - 1, visited);
     }
-    const cleanTarget = targetPath.split("?")[0].replace(/\/__data\.json$/, "");
-    const query = targetPath.includes("?") ? targetPath.slice(targetPath.indexOf("?")) : "?x-sveltekit-invalidated=01";
-    const nextPath = `${cleanTarget}/__data.json${query}`;
-    logger.info(ctx.op || "sveltekit", ctx.corrId || "-", "follow_redirect", { to: cleanTarget });
-    return fetchSvelteKitPage(nextPath, ctx, false);
   }
-  return decoded;
+  if (ctx.strict) {
+    if (!raw || raw.type !== "data" || !Array.isArray(raw.nodes) || raw.nodes.length === 0) {
+      throw new MiruroError(
+        decoded.redirect ? "not_found" : "unavailable",
+        decoded.redirect ? ERROR_KIND.NOT_FOUND : ERROR_KIND.VALIDATION_ERROR,
+        `Strict SvelteKit validation failed on ${path.split("?")[0]}`
+      );
+    }
+  }
+  return {
+    ...decoded,
+    finalPath: path
+  };
 }
 async function fetchDiscover(ctx = {}) {
   await null;
@@ -928,7 +1115,9 @@ async function fetchSchedule(ctx = {}) {
 }
 function findPrimaryAnimeObject(merged, targetId) {
   if (!merged || typeof merged !== "object") return null;
-  if (looksLikeAnimeEntry(merged) && (!targetId || merged.id === targetId)) return merged;
+  if (looksLikeAnimeEntry(merged) && (!targetId || sanitizeId(merged.id) === sanitizeId(targetId))) {
+    return merged;
+  }
   const visited = /* @__PURE__ */ new Set();
   function walk(node, depth) {
     if (!node || typeof node !== "object" || depth > 5) return null;
@@ -960,17 +1149,54 @@ function findPrimaryAnimeObject(merged, targetId) {
   }
   return walk(merged, 0);
 }
+function isEpisodeLike(el) {
+  if (!el || typeof el !== "object" || Array.isArray(el)) return false;
+  return "episode" in el || "number" in el || "ep" in el || "episodeNumber" in el || "episode_number" in el || "epNum" in el || "num" in el;
+}
 function extractRawEpisodes(merged) {
   if (!merged || typeof merged !== "object") return [];
   const visited = /* @__PURE__ */ new Set();
   const candidates = [];
+  function pushList(list) {
+    if (!Array.isArray(list)) return;
+    for (let i = 0; i < list.length; i++) {
+      if (list[i] && typeof list[i] === "object") candidates.push(list[i]);
+    }
+  }
+  function pushEpisodeContainer(container) {
+    if (!container || typeof container !== "object") return;
+    if (Array.isArray(container)) {
+      pushList(container);
+      return;
+    }
+    const subKeys = ["sub", "dub", "raw", "episodes", "items", "list"];
+    let matched = false;
+    for (let i = 0; i < subKeys.length; i++) {
+      const val = container[subKeys[i]];
+      if (Array.isArray(val)) {
+        pushList(val);
+        matched = true;
+      }
+    }
+    if (!matched) {
+      const numericKeys = Object.keys(container).filter((k) => /^\d+$/.test(k));
+      if (numericKeys.length > 0) {
+        for (let i = 0; i < numericKeys.length; i++) {
+          const v = container[numericKeys[i]];
+          if (v && typeof v === "object") {
+            candidates.push({ number: Number(numericKeys[i]), ...v });
+          }
+        }
+      }
+    }
+  }
   function walk(node, depth) {
-    if (!node || typeof node !== "object" || depth > 6) return;
+    if (!node || typeof node !== "object" || depth > 7) return;
     if (visited.has(node)) return;
     visited.add(node);
     if (Array.isArray(node)) {
-      if (node.length > 0 && node[0] && typeof node[0] === "object" && ("episode" in node[0] || "number" in node[0] || "ep" in node[0] || "episodeNumber" in node[0])) {
-        candidates.push(...node);
+      if (node.length > 0 && isEpisodeLike(node[0])) {
+        pushList(node);
         return;
       }
       for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
@@ -979,8 +1205,8 @@ function extractRawEpisodes(merged) {
     const keys = Object.keys(node);
     for (let i = 0; i < keys.length; i++) {
       const k = keys[i];
-      if (k === "episodes" && Array.isArray(node[k])) {
-        candidates.push(...node[k]);
+      if (k === "episodes" || k === "episodeList" || k === "episodesList") {
+        pushEpisodeContainer(node[k]);
       } else {
         walk(node[k], depth + 1);
       }
@@ -993,34 +1219,53 @@ async function fetchInfo(refOrId, maybeSlug, ctx = {}) {
   await null;
   const parsed = parseRef(refOrId);
   const id = parsed.id || sanitizeId(refOrId);
-  const slug = maybeSlug || parsed.slug || "anime";
-  if (!id) {
+  const inputSlug = cleanSlug(maybeSlug || parsed.slug, id);
+  if (!id || id === "item") {
     throw new MiruroError("not_found", ERROR_KIND.NOT_FOUND, "Missing anime id");
   }
   const cacheKey = `info_${id}`;
   const cached = readCache(cacheKey);
   if (cached) return cached;
-  const path = `/info/${encodeURIComponent(id)}/${encodeURIComponent(slug)}/__data.json?x-sveltekit-invalidated=01`;
-  const decoded = await fetchSvelteKitPage(path, ctx);
+  const primaryPath = `/info/${encodeURIComponent(id)}/${encodeURIComponent(inputSlug)}/__data.json?x-sveltekit-invalidated=01`;
+  let decoded;
+  try {
+    decoded = await fetchSvelteKitPage(primaryPath, ctx, 3);
+  } catch (err) {
+    if (err instanceof MiruroError && err.kind === ERROR_KIND.NOT_FOUND) {
+      const fallbackPath = `/info/${encodeURIComponent(id)}/__data.json?x-sveltekit-invalidated=01`;
+      decoded = await fetchSvelteKitPage(fallbackPath, ctx, 3);
+    } else {
+      throw err;
+    }
+  }
   const rawAnime = findPrimaryAnimeObject(decoded.merged, id) || decoded.merged?.anime || decoded.merged;
-  const normalized = normalizeAnimeItem({ id, slug, ...rawAnime || {} });
+  const routeSlugMatch = String(decoded.finalPath || "").match(/\/info\/[^/]+\/([^/?#]+)\/__data\.json/i);
+  const canonicalSlug = cleanSlug(
+    routeSlugMatch ? decodeURIComponent(routeSlugMatch[1]) : rawAnime?.slug || inputSlug,
+    rawAnime?.title?.romaji || rawAnime?.title?.english || rawAnime?.title || inputSlug
+  );
+  const normalized = normalizeAnimeItem({ id, slug: canonicalSlug, ...rawAnime || {} });
+  const itemSlug = parseRef(normalized?.ref).slug || canonicalSlug;
+  const preferredAudio = getPreferredAudio();
   const rawEps = extractRawEpisodes(decoded.merged);
   const episodes2 = [];
   const seenEp = /* @__PURE__ */ new Set();
   for (let i = 0; i < rawEps.length; i++) {
     const e = rawEps[i];
     if (!e || typeof e !== "object") continue;
-    const num = Number(e.number ?? e.episode ?? e.ep ?? e.episodeNumber ?? i + 1);
+    const rawNum = e.number ?? e.episode ?? e.ep ?? e.episodeNumber ?? e.episode_number ?? e.epNum ?? e.num ?? i + 1;
+    const num = Math.floor(Number(rawNum));
     if (!Number.isFinite(num) || num <= 0) continue;
     if (seenEp.has(num)) continue;
     seenEp.add(num);
+    const thumb = pickHttpsUrl(e.thumbnail || e.image || e.snapshot);
     episodes2.push({
       id: `${id}-ep-${num}`,
-      ref: encodeEpisodeRef(id, slug, num, "sub"),
+      ref: encodeEpisodeRef(id, itemSlug, num, preferredAudio),
       season: 1,
-      number: Math.floor(num),
-      title: String(e.title || e.name || `Episodio ${Math.floor(num)}`).slice(0, 140),
-      ...pickHttpsUrl(e.thumbnail || e.image) ? { poster: pickHttpsUrl(e.thumbnail || e.image) } : {}
+      number: num,
+      title: String(e.title || e.name || `Episodio ${num}`).slice(0, 140),
+      ...thumb ? { poster: thumb } : {}
     });
   }
   if (episodes2.length === 0) {
@@ -1028,7 +1273,7 @@ async function fetchInfo(refOrId, maybeSlug, ctx = {}) {
     for (let n = 1; n <= count; n++) {
       episodes2.push({
         id: `${id}-ep-${n}`,
-        ref: encodeEpisodeRef(id, slug, n, "sub"),
+        ref: encodeEpisodeRef(id, itemSlug, n, preferredAudio),
         season: 1,
         number: n,
         title: `Episodio ${n}`
@@ -1038,6 +1283,7 @@ async function fetchInfo(refOrId, maybeSlug, ctx = {}) {
   episodes2.sort((a, b) => a.number - b.number);
   const result = {
     item: normalized,
+    slug: itemSlug,
     episodes: episodes2,
     raw: decoded.merged
   };
@@ -1047,18 +1293,22 @@ async function fetchInfo(refOrId, maybeSlug, ctx = {}) {
 async function fetchWatch(id, slug, { ep = 1, audio = "sub" } = {}, ctx = {}) {
   await null;
   const cleanId = sanitizeId(id);
-  const cleanSlug = slugifyTitle(slug || "anime");
+  const resolvedSlug = cleanSlug(slug, cleanId);
+  const epNum = Math.max(1, Math.floor(Number(ep) || 1));
+  const track = audio === "dub" ? "dub" : "sub";
   const params = new URLSearchParams({
-    ep: String(ep || 1),
-    audio: audio === "dub" ? "dub" : "sub",
+    ep: String(epNum),
+    audio: track,
     "x-sveltekit-invalidated": "01"
   });
-  const path = `/watch/${encodeURIComponent(cleanId)}/${encodeURIComponent(cleanSlug)}/__data.json?${params.toString()}`;
-  const decoded = await fetchSvelteKitPage(path, ctx, true);
+  const path = `/watch/${encodeURIComponent(cleanId)}/${encodeURIComponent(resolvedSlug)}/__data.json?${params.toString()}`;
+  const decoded = await fetchSvelteKitPage(path, { ...ctx, strict: true }, 3);
+  const finalCleanPath = String(decoded.finalPath || path).split("?")[0].replace(/\/__data\.json$/, "");
+  const watchUrl = `${BASE_URL}${finalCleanPath.startsWith("/watch/") ? finalCleanPath : `/watch/${encodeURIComponent(cleanId)}/${encodeURIComponent(resolvedSlug)}`}?ep=${encodeURIComponent(String(epNum))}&audio=${track}`;
   return {
     merged: decoded.merged,
     nodes: decoded.nodes,
-    watchUrl: `${BASE_URL}/watch/${encodeURIComponent(cleanId)}/${encodeURIComponent(cleanSlug)}?ep=${encodeURIComponent(String(ep || 1))}&audio=${audio === "dub" ? "dub" : "sub"}`
+    watchUrl
   };
 }
 async function fetchSourceStatus({ id, n = 1, track = "sub" } = {}, ctx = {}) {
@@ -1263,30 +1513,20 @@ var categories = withExportMiddleware("categories", async () => {
 
 // src/exports/resolve.js
 var STREAM_URL_RE = /^https:\/\/[^\s"'<>]+(?:\.m3u8|\.mp4|\.mpd|\/playlist|\/master|manifest)/i;
-function getPreferredAudio() {
-  try {
-    if (typeof kino !== "undefined" && kino.config) {
-      const pref = String(kino.config.get("audioPref") || "").toLowerCase();
-      if (pref === "dub") return "dub";
-    }
-  } catch {
-  }
-  return "sub";
-}
 function collectWatchStreams(merged) {
   const streams = [];
   const subtitles = [];
   let skip = null;
   const visited = /* @__PURE__ */ new Set();
   function walk(node, depth) {
-    if (!node || typeof node !== "object" || depth > 7) return;
+    if (!node || typeof node !== "object" || depth > 8) return;
     if (visited.has(node)) return;
     visited.add(node);
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
       return;
     }
-    const candidateUrl = node.url || node.file || node.src || node.streamUrl;
+    const candidateUrl = node.url || node.file || node.src || node.streamUrl || node.hls || node.link;
     if (typeof candidateUrl === "string" && candidateUrl.startsWith("https://")) {
       const lower = candidateUrl.toLowerCase();
       const kind = String(node.kind || node.type || "").toLowerCase();
@@ -1329,6 +1569,21 @@ function buildAudioAlternatives(id, slug, ep, currentAudio) {
     }
   ];
 }
+function buildStreamHeaders(streamUrl, explicitHeaders, authHeaders) {
+  if (explicitHeaders && typeof explicitHeaders === "object") {
+    const clean = { ...explicitHeaders };
+    delete clean.Origin;
+    delete clean.origin;
+    return clean;
+  }
+  if (isMiruroHost(streamUrl)) {
+    return {
+      Referer: `${BASE_URL}/`,
+      "User-Agent": authHeaders["User-Agent"]
+    };
+  }
+  return void 0;
+}
 var resolve = withExportMiddleware("resolve", async (ctx, ref, options = {}) => {
   await null;
   const parsed = parseRef(ref);
@@ -1346,17 +1601,21 @@ var resolve = withExportMiddleware("resolve", async (ctx, ref, options = {}) => 
     });
   }
   const extracted = collectWatchStreams(watchData.merged);
-  const authHeaders = getAuthHeaders();
+  const authHeaders = getAuthHeaders(watchData.watchUrl);
   if (extracted.streams.length > 0) {
     const primary = extracted.streams[0];
-    const rest = extracted.streams.slice(1, 5).map((s) => ({
-      url: s.url,
-      label: s.label,
-      headers: s.headers || { Referer: `${BASE_URL}/`, "User-Agent": authHeaders["User-Agent"] }
-    }));
+    const primaryHeaders = buildStreamHeaders(primary.url, primary.headers, authHeaders);
+    const rest = extracted.streams.slice(1, 5).map((s) => {
+      const hdrs = buildStreamHeaders(s.url, s.headers, authHeaders);
+      return {
+        url: s.url,
+        label: s.label,
+        ...hdrs ? { headers: hdrs } : {}
+      };
+    });
     return {
       url: primary.url,
-      headers: primary.headers || { Referer: `${BASE_URL}/`, "User-Agent": authHeaders["User-Agent"] },
+      ...primaryHeaders ? { headers: primaryHeaders } : {},
       ...extracted.subtitles.length ? { subtitles: extracted.subtitles.slice(0, 10) } : {},
       ...extracted.skip ? { skip: extracted.skip } : {},
       alternatives: [...rest, ...buildAudioAlternatives(parsed.id, parsed.slug, ep, audio)]
@@ -1364,18 +1623,21 @@ var resolve = withExportMiddleware("resolve", async (ctx, ref, options = {}) => 
   }
   if (typeof kino !== "undefined" && kino.browser && typeof kino.browser.capture === "function") {
     logger.info("resolve", ctx.corrId, "browser_capture_start", { ep, audio });
+    const captureHeaders = {
+      Referer: `${BASE_URL}/`,
+      "User-Agent": authHeaders["User-Agent"],
+      ...authHeaders.Cookie ? { Cookie: authHeaders.Cookie } : {}
+    };
     const captured = await kino.browser.capture(watchData.watchUrl, {
-      timeoutMs: 18e3,
-      headers: {
-        Referer: `${BASE_URL}/`,
-        "User-Agent": authHeaders["User-Agent"]
-      }
+      timeoutMs: 2e4,
+      headers: captureHeaders
     });
     const streamUrl = captured?.url || (Array.isArray(captured?.urls) ? captured.urls.find((u) => typeof u === "string" && u.startsWith("https://")) : null);
     if (streamUrl) {
+      const resolvedHeaders = buildStreamHeaders(streamUrl, captured.headers, authHeaders);
       return {
         url: streamUrl,
-        headers: captured.headers || { Referer: `${BASE_URL}/`, "User-Agent": authHeaders["User-Agent"] },
+        ...resolvedHeaders ? { headers: resolvedHeaders } : {},
         ...Array.isArray(captured.subtitles) && captured.subtitles.length ? { subtitles: captured.subtitles } : {},
         alternatives: buildAudioAlternatives(parsed.id, parsed.slug, ep, audio)
       };
@@ -1386,33 +1648,45 @@ var resolve = withExportMiddleware("resolve", async (ctx, ref, options = {}) => 
 
 // src/exports/settings.js
 function hasSavedCookie() {
+  return Boolean(getCombinedCookie());
+}
+function getManualUserAgent() {
   try {
     if (typeof kino !== "undefined" && kino.config) {
-      const c = String(kino.config.get("cfCookie") || "").trim();
-      if (c) return true;
-    }
-    if (typeof kino !== "undefined" && kino.storage) {
-      const s = kino.storage.get("miruro_cf_cookie");
-      if (s) return true;
+      return String(kino.config.get("userAgent") || "").trim();
     }
   } catch {
   }
-  return false;
+  return "";
 }
 var settingsStatus = withSettingsMiddleware(
   "settingsStatus",
   async () => {
     await null;
     const en = isEnglish();
+    const expired = isSessionExpired();
     const hasCookie = hasSavedCookie();
     const summary = logger.getSummary();
-    let text = hasCookie ? en ? "Session verified (cookie stored)." : "Sesión verificada (cookie guardada)." : en ? "Direct connection (no stored cookie)." : "Conexión directa (sin cookie guardada).";
-    if (summary.errors > 0) {
+    let text;
+    if (expired) {
+      text = en ? "Cloudflare requested new verification. Open Verify in browser." : "Cloudflare pidió nueva verificación. Abre «Verificar en navegador».";
+    } else if (hasCookie) {
+      text = en ? "Session verified (cookies stored locally)." : "Sesión verificada (cookies guardadas de forma local).";
+    } else {
+      text = en ? "Direct connection (no stored cookies)." : "Conexión directa (sin cookies guardadas).";
+    }
+    if (summary.errors > 0 && !expired) {
       text += en ? ` Recent errors: ${summary.errors}.` : ` Errores recientes: ${summary.errors}.`;
     }
-    return { sessionStatus: text };
+    return {
+      sessionStatus: text,
+      hide: ["cfCookie2", "cfCookie3"]
+    };
   },
-  () => ({ sessionStatus: isEnglish() ? "Status unavailable" : "Estado no disponible" })
+  () => ({
+    sessionStatus: isEnglish() ? "Status unavailable" : "Estado no disponible",
+    hide: ["cfCookie2", "cfCookie3"]
+  })
 );
 async function runVerifySession(source = "settings") {
   await null;
@@ -1420,55 +1694,63 @@ async function runVerifySession(source = "settings") {
   if (typeof kino === "undefined" || !kino.visualBrowser || !kino.visualBrowser.available) {
     return {
       ok: false,
-      message: en ? "Visual browser is not available on this device. Paste your cf_clearance cookie below." : "El navegador integrado no está disponible en este dispositivo. Pega tu cookie cf_clearance abajo."
+      message: en ? "Visual browser is not available on this device. Paste your cookies below." : "El navegador integrado no está disponible en este dispositivo. Pega tus cookies abajo."
     };
   }
+  const hadManualUa = Boolean(getManualUserAgent());
   try {
     const res = await kino.visualBrowser.open({
-      url: `${BASE_URL}/discover`,
+      url: `${BASE_URL}/`,
       title: en ? "Verify Miruro session" : "Verifica tu sesión en Miruro",
-      doneWhen: {
-        urlMatches: "^https://miruro\\.cx/(discover|trending|schedule|watch|$)"
-      },
+      userAgent: "browser",
       collect: {
-        cookies: ["cf_clearance"],
+        cookies: ["cf_clearance", "__cf_bm", "XSRF-TOKEN", "miruro_session"],
         storeAs: {
           setting: "cfCookie",
           format: "header",
+          spill: ["cfCookie2", "cfCookie3"],
           ...source === "screen" ? { thenEvent: "sessionVerified" } : {}
         }
       },
-      timeoutMs: 12e4
+      timeoutMs: 3e5
     });
     if (res && res.status === "done") {
+      markSessionExpired(false);
+      const effectiveUa = typeof res.userAgent === "string" && res.userAgent.trim() ? res.userAgent.trim().slice(0, 300) : BROWSER_USER_AGENT;
       try {
         if (typeof kino.storage !== "undefined") {
           kino.storage.set("miruro_verified_at", String(Date.now()));
-          if (typeof res.userAgent === "string" && res.userAgent.trim()) {
-            kino.storage.set("miruro_ua", res.userAgent.trim().slice(0, 300));
-          }
+          kino.storage.set("miruro_ua", effectiveUa);
         }
       } catch {
       }
       logger.info("verifySession", source, "visual_browser_done", {
-        stored: res.stored === true
+        stored: res.stored === true,
+        cookieCount: Array.isArray(res.storedNames) ? res.storedNames.length : 0
       });
       return {
         ok: true,
         refresh: true,
+        clearManualUa: hadManualUa,
         message: en ? "Session verified. You can now browse and watch anime." : "Sesión verificada. Ya puedes explorar y ver anime."
+      };
+    }
+    if (res && res.status === "timeout") {
+      return {
+        ok: false,
+        message: en ? "Verification timed out. Open the browser again and tap Done when ready." : "La verificación tardó demasiado. Abre el navegador de nuevo y pulsa Listo."
       };
     }
     return {
       ok: false,
-      message: en ? "Verification was closed before finishing." : "Cerraste la verificación antes de completarla."
+      message: en ? "Verification was closed before pressing Done." : "Cerraste la ventana antes de pulsar Listo."
     };
   } catch (err) {
     const code = String(err?.code || "unavailable");
     logger.warn("verifySession", source, "visual_browser_failed", { code });
     return {
       ok: false,
-      message: en ? "Could not open the browser window right now." : "No se pudo abrir la ventana del navegador en este momento."
+      message: code === "store_failed" ? en ? "Cookies exceeded storage capacity." : "Las cookies superaron el límite permitido." : en ? "Could not open the browser window right now." : "No se pudo abrir la ventana del navegador en este momento."
     };
   }
 }
@@ -1481,22 +1763,25 @@ var action = withSettingsMiddleware(
       const outcome = await runVerifySession("settings");
       return {
         message: outcome.message,
-        refresh: outcome.refresh === true
+        refresh: outcome.refresh === true,
+        ...outcome.ok && outcome.clearManualUa ? { clearSettings: ["userAgent"] } : {}
       };
     }
     if (key === "clearSession") {
       clearMiruroCache();
+      markSessionExpired(false);
       try {
         if (typeof kino !== "undefined" && kino.storage) {
           kino.storage.remove("miruro_cf_cookie");
           kino.storage.remove("miruro_ua");
           kino.storage.remove("miruro_verified_at");
+          kino.storage.remove("miruro_session_expired");
         }
       } catch {
       }
       logger.clear();
       return {
-        clearSettings: ["cfCookie", "userAgent"],
+        clearSettings: ["cfCookie", "cfCookie2", "cfCookie3", "userAgent"],
         refresh: true,
         message: en ? "Cookies and local cache cleared." : "Cookies y caché local eliminadas."
       };
@@ -1517,11 +1802,13 @@ var validateSettings = withSettingsMiddleware(
     if ("audioPref" in next && next.audioPref !== "sub" && next.audioPref !== "dub") {
       errors.audioPref = en ? "Choose SUB or DUB." : "Elige SUB o DUB.";
     }
-    if ("cfCookie" in next && typeof next.cfCookie === "string" && next.cfCookie.length > 0) {
-      if (/[\r\n\0]/.test(next.cfCookie)) {
-        errors.cfCookie = en ? "Cookie cannot contain line breaks." : "La cookie no puede contener saltos de línea.";
-      } else if (next.cfCookie.length > 1024) {
-        errors.cfCookie = en ? "Cookie is too long." : "La cookie es demasiado larga.";
+    for (const slot of ["cfCookie", "cfCookie2", "cfCookie3"]) {
+      if (slot in next && typeof next[slot] === "string" && next[slot].length > 0) {
+        if (/[\r\n\0]/.test(next[slot])) {
+          errors[slot] = en ? "Cookie cannot contain line breaks." : "La cookie no puede contener saltos de línea.";
+        } else if (next[slot].length > 500) {
+          errors[slot] = en ? "Cookie block is too long." : "Este bloque de cookie es demasiado largo.";
+        }
       }
     }
     if ("userAgent" in next && typeof next.userAgent === "string" && next.userAgent.length > 0) {
@@ -1683,15 +1970,45 @@ function cleanArgId(raw) {
   const s = raw.trim().replace(/[^A-Za-z0-9._~-]/g, "");
   return s.slice(0, 128);
 }
+function resolveOpenArgs(route) {
+  const params = route && typeof route.params === "object" && route.params ? route.params : null;
+  const legacyArgs = route && typeof route.args === "object" && route.args ? route.args : null;
+  if (params && (params.id || params.ref || params.slug)) return params;
+  if (legacyArgs && (legacyArgs.id || legacyArgs.ref || legacyArgs.slug)) return legacyArgs;
+  return params || legacyArgs || {};
+}
+function shouldShowCloudflareBanner(state) {
+  return Boolean(
+    isSessionExpired() || state?.cfExpired === true || state?.errorKind === ERROR_KIND.CLOUDFLARE_CHALLENGE || state?.searchErrorKind === ERROR_KIND.CLOUDFLARE_CHALLENGE || state?.detail?.errorKind === ERROR_KIND.CLOUDFLARE_CHALLENGE
+  );
+}
+function buildCloudflareBanner() {
+  return {
+    type: "banner",
+    key: "cfExpiredBanner",
+    role: "warning",
+    title: "Verificación de Cloudflare requerida",
+    titleEn: "Cloudflare verification required",
+    text: "Las cookies guardadas caducaron o Miruro pidió nueva verificación.",
+    textEn: "Saved cookies expired or Miruro requested a new verification.",
+    action: {
+      label: "Verificar sesión",
+      labelEn: "Verify session",
+      onTap: { event: "verifySession", timeoutMs: 3e4 }
+    }
+  };
+}
 function withScreenOpenArgs(item) {
   const parsed = parseRef(item.ref);
+  const id = parsed.id || sanitizeId(item.id);
+  const slug = cleanSlug(parsed.slug, item.title || id);
   return {
     ...item,
     open: {
       screen: {
         args: {
-          id: parsed.id || item.id,
-          slug: parsed.slug || slugifyTitle(item.title),
+          id,
+          slug,
           ref: item.ref,
           title: item.title
         }
@@ -1783,6 +2100,9 @@ function buildHomeBody(state, device) {
   const category = state.category || "trending";
   const items = Array.isArray(state.items?.[category]) ? state.items[category] : [];
   const children = [];
+  if (shouldShowCloudflareBanner(state)) {
+    children.push(buildCloudflareBanner());
+  }
   children.push({
     type: "TabBar",
     key: "categoryTabs",
@@ -1805,8 +2125,8 @@ function buildHomeBody(state, device) {
       icon: "movie",
       title: "Sin títulos disponibles",
       titleEn: "No titles available",
-      text: "Toca Reintentar o verifica tu sesión en Ajustes si Miruro solicita validación.",
-      textEn: "Tap Retry or verify your session in Settings if Miruro asks for validation."
+      text: "Toca Reintentar o verifica tu sesión si Miruro solicita validación.",
+      textEn: "Tap Retry or verify your session if Miruro asks for validation."
     });
     children.push({
       type: "ElevatedButton",
@@ -1820,12 +2140,15 @@ function buildHomeBody(state, device) {
   } else {
     const featured = items[0];
     if (featured) {
+      const heroImg = featured.backdrop || featured.poster;
+      const heroHeaders = heroImg ? getImageHeaders(heroImg) : void 0;
       children.push({
         type: "heroCard",
         key: `hero_${featured.id}`,
         title: featured.title,
         text: (featured.overview || (featured.genres || []).join(" · ") || "Disponible en Miruro").slice(0, 180),
-        ...featured.backdrop || featured.poster ? { image: featured.backdrop || featured.poster } : {},
+        ...heroImg ? { image: heroImg } : {},
+        ...heroHeaders ? { headers: heroHeaders } : {},
         buttons: [
           {
             type: "ElevatedButton",
@@ -1865,22 +2188,24 @@ function buildHomeBody(state, device) {
 function buildSearchBody(state) {
   const results = Array.isArray(state.searchResults) ? state.searchResults : [];
   const query = String(state.searchQuery || "");
-  const children = [
-    {
-      type: "TextField",
-      key: "searchBox",
-      kind: "search",
-      labelText: "Buscar anime en Miruro",
-      labelTextEn: "Search anime on Miruro",
-      hintText: "Ej. Jujutsu Kaisen, Frieren...",
-      hintTextEn: "E.g. Jujutsu Kaisen, Frieren...",
-      trailingIcon: "search",
-      trailingLabel: "Buscar",
-      trailingLabelEn: "Search",
-      onTrailingTap: "runSearch",
-      onSubmitted: "runSearch"
-    }
-  ];
+  const children = [];
+  if (shouldShowCloudflareBanner(state)) {
+    children.push(buildCloudflareBanner());
+  }
+  children.push({
+    type: "TextField",
+    key: "searchBox",
+    kind: "search",
+    labelText: "Buscar anime en Miruro",
+    labelTextEn: "Search anime on Miruro",
+    hintText: "Ej. Jujutsu Kaisen, Frieren...",
+    hintTextEn: "E.g. Jujutsu Kaisen, Frieren...",
+    trailingIcon: "search",
+    trailingLabel: "Buscar",
+    trailingLabelEn: "Search",
+    onTrailingTap: "runSearch",
+    onSubmitted: "runSearch"
+  });
   if (state.searchErrorMessage) {
     children.push(buildErrorCard(state.searchErrorKind, state.searchErrorMessage));
   } else if (state.searching) {
@@ -1941,16 +2266,13 @@ function buildSearchBody(state) {
 }
 function buildSettingsBody(state) {
   const summary = logger.getSummary();
-  const hasCookie = (() => {
-    try {
-      return Boolean(
-        typeof kino !== "undefined" && kino.config && String(kino.config.get("cfCookie") || "").trim() || typeof kino !== "undefined" && kino.storage && kino.storage.get("miruro_cf_cookie")
-      );
-    } catch {
-      return false;
-    }
-  })();
-  const children = [
+  const expired = isSessionExpired() || state?.cfExpired === true;
+  const hasCookie = Boolean(getCombinedCookie());
+  const children = [];
+  if (expired) {
+    children.push(buildCloudflareBanner());
+  }
+  children.push(
     {
       type: "Card",
       key: "sessionCard",
@@ -1971,9 +2293,9 @@ function buildSettingsBody(state) {
               type: "Text",
               style: "p",
               canRequestFocus: true,
-              color: hasCookie ? "success" : "muted",
-              text: hasCookie ? "Sesión verificada (cookie guardada de forma local)." : "Sin cookie guardada. Si Miruro pide verificación, abre el navegador.",
-              textEn: hasCookie ? "Session verified (cookie stored locally)." : "No stored cookie. If Miruro asks for verification, open the browser."
+              color: expired ? "warning" : hasCookie ? "success" : "muted",
+              text: expired ? "Cloudflare pidió nueva verificación. Abre la ventana web y pulsa Listo cuando cargue miruro.cx." : hasCookie ? "Sesión verificada (cookies guardadas de forma local)." : "Sin cookies guardadas. Si Miruro pide verificación, abre la ventana web.",
+              textEn: expired ? "Cloudflare requested a new verification. Open the web window and tap Done once miruro.cx loads." : hasCookie ? "Session verified (cookies stored locally)." : "No stored cookies. If Miruro asks for verification, open the web window."
             },
             {
               type: "ElevatedButton",
@@ -2032,7 +2354,7 @@ function buildSettingsBody(state) {
         }
       ]
     }
-  ];
+  );
   return {
     type: "SingleChildScrollView",
     key: "scroll-settings",
@@ -2052,11 +2374,65 @@ function buildDetailScreen(state) {
   const episodes2 = Array.isArray(detail.episodes) ? detail.episodes : [];
   const shareNode = buildShareSheet(state.share || null);
   const bodyChildren = [];
+  if (shouldShowCloudflareBanner(state)) {
+    bodyChildren.push(buildCloudflareBanner());
+  }
   if (detail.errorMessage) {
     bodyChildren.push(buildErrorCard(detail.errorKind, detail.errorMessage));
   } else if (detail.loading || !item) {
     bodyChildren.push(buildSkeletonGrid());
   } else {
+    const posterHeaders = item.poster ? getImageHeaders(item.poster) : void 0;
+    const firstEp = episodes2[0] || null;
+    const actionButtons = [];
+    if (firstEp) {
+      actionButtons.push({
+        type: "ElevatedButton",
+        key: "playFirstEpisode",
+        icon: "play",
+        labelText: episodes2.length > 1 ? `Reproducir Ep ${firstEp.number}` : "Reproducir ahora",
+        labelTextEn: episodes2.length > 1 ? `Play Ep ${firstEp.number}` : "Play now",
+        autofocus: true,
+        onPressed: {
+          go: {
+            play: {
+              ref: firstEp.ref,
+              kind: "episode",
+              id: sanitizeId(firstEp.id || `${item.id}-ep-${firstEp.number}`),
+              title: `${item.title} · Ep ${firstEp.number}`.slice(0, 140),
+              ...item.adult === true ? { adult: true } : {}
+            }
+          }
+        }
+      });
+    }
+    actionButtons.push({
+      type: firstEp ? "TextButton" : "ElevatedButton",
+      key: "openInKinoTitle",
+      icon: "movie",
+      labelText: "Abrir en Kino",
+      labelTextEn: "Open in Kino",
+      ...!firstEp ? { autofocus: true } : {},
+      onPressed: {
+        go: {
+          title: {
+            ref: item.ref,
+            kind: item.kind || "series",
+            id: sanitizeId(item.id),
+            title: item.title,
+            ...item.adult === true ? { adult: true } : {}
+          }
+        }
+      }
+    });
+    actionButtons.push({
+      type: "TextButton",
+      key: "shareTitleBtn",
+      icon: "share",
+      labelText: "Compartir",
+      labelTextEn: "Share",
+      onPressed: { event: "openShare", arg: "title" }
+    });
     bodyChildren.push({
       type: "Row",
       wrap: true,
@@ -2068,6 +2444,7 @@ function buildDetailScreen(state) {
             type: "Image",
             key: "detailPoster",
             url: item.poster,
+            ...posterHeaders ? { headers: posterHeaders } : {},
             aspect: "2:3",
             width: { compact: 120, expanded: 160 },
             borderRadius: "medium",
@@ -2115,35 +2492,7 @@ function buildDetailScreen(state) {
               type: "Row",
               wrap: true,
               gap: 12,
-              children: [
-                {
-                  type: "ElevatedButton",
-                  key: "openInKinoTitle",
-                  icon: "play",
-                  labelText: "Abrir en Kino",
-                  labelTextEn: "Open in Kino",
-                  autofocus: true,
-                  onPressed: {
-                    go: {
-                      title: {
-                        ref: item.ref,
-                        kind: item.kind || "series",
-                        id: item.id,
-                        title: item.title,
-                        ...item.adult === true ? { adult: true } : {}
-                      }
-                    }
-                  }
-                },
-                {
-                  type: "TextButton",
-                  key: "shareTitleBtn",
-                  icon: "share",
-                  labelText: "Compartir",
-                  labelTextEn: "Share",
-                  onPressed: { event: "openShare", arg: "title" }
-                }
-              ]
+              children: actionButtons
             }
           ]
         }
@@ -2158,7 +2507,7 @@ function buildDetailScreen(state) {
         text: `Episodios (${episodes2.length})`,
         textEn: `Episodes (${episodes2.length})`
       });
-      const shownEps = episodes2.slice(0, 40);
+      const shownEps = episodes2.slice(0, 60);
       for (let i = 0; i < shownEps.length; i++) {
         const ep = shownEps[i];
         bodyChildren.push({
@@ -2174,8 +2523,8 @@ function buildDetailScreen(state) {
               play: {
                 ref: ep.ref,
                 kind: "episode",
-                id: `${item.id}-ep-${ep.number}`,
-                title: `${item.title} · Ep ${ep.number}`,
+                id: sanitizeId(ep.id || `${item.id}-ep-${ep.number}`),
+                title: `${item.title} · Ep ${ep.number}`.slice(0, 140),
                 ...item.adult === true ? { adult: true } : {}
               }
             }
@@ -2229,7 +2578,8 @@ function buildDetailScreen(state) {
 var screen = withScreenMiddleware("screen", async (_ctx, payload = {}) => {
   await null;
   const { state = {}, route = { name: "main" }, device = "phone" } = payload;
-  if (route?.name === "detail") {
+  const openArgs = resolveOpenArgs(route);
+  if (route?.name === "detail" || (openArgs.id || openArgs.ref) && !state.items && !state.searchResults && state.detail?.item) {
     return buildDetailScreen(state);
   }
   const activeTab = state.tab || "home";
@@ -2311,17 +2661,20 @@ async function loadCategoryData(category, ctx) {
 }
 async function loadDetailFromArgs(args, ctx) {
   await null;
-  const id = cleanArgId(args?.id || parseRef(args?.ref).id);
-  const slug = slugifyTitle(args?.slug || parseRef(args?.ref).slug || args?.title || id);
+  const parsed = parseRef(args?.ref);
+  const id = cleanArgId(args?.id || parsed.id);
+  const slug = cleanSlug(args?.slug || parsed.slug, args?.title || id);
   if (!id) {
     throw new MiruroError("not_found", ERROR_KIND.NOT_FOUND, "Invalid detail route args");
   }
-  const info = await fetchInfo(id, slug, ctx);
+  const info = await fetchInfo(args?.ref || id, slug, ctx);
+  const resolvedSlug = info.slug || parseRef(info.item?.ref).slug || slug;
   return {
     loading: false,
     errorKind: null,
     errorMessage: null,
-    item: info.item || { id, ref: `${id}::${slug}`, title: String(args?.title || id), kind: "series" },
+    slug: resolvedSlug,
+    item: info.item || { id, ref: `${id}::${resolvedSlug}`, title: String(args?.title || id), kind: "series" },
     episodes: info.episodes || []
   };
 }
@@ -2331,25 +2684,46 @@ var screenEvent = withScreenMiddleware(
     await null;
     const { name, arg, value, state = {}, route = { name: "main" }, installed = {} } = payload;
     if (name === "open") {
-      if (route?.name === "detail" || route?.args && (route.args.id || route.args.ref)) {
+      const openArgs = resolveOpenArgs(route);
+      if (route?.name === "detail" || openArgs.id || openArgs.ref) {
         try {
-          const detail = await loadDetailFromArgs(route.args || route.params || {}, ctx);
+          const detail = await loadDetailFromArgs(openArgs, ctx);
           if (route?.name !== "detail") {
             return {
-              route: { push: "detail", params: { id: detail.item.id } },
-              state: { detail }
+              route: {
+                push: "detail",
+                params: {
+                  id: detail.item.id,
+                  slug: detail.slug,
+                  ref: detail.item.ref
+                }
+              },
+              state: { detail, cfExpired: false }
             };
           }
-          return { state: { detail } };
+          return { state: { detail, cfExpired: false } };
         } catch (err) {
           const kind = err instanceof MiruroError ? err.kind : ERROR_KIND.INTERNAL;
           const kinoCode = err instanceof MiruroError ? err.kinoCode : "unavailable";
+          const isCf = kind === ERROR_KIND.CLOUDFLARE_CHALLENGE;
+          const fallbackPush = route?.name !== "detail" && openArgs.id ? {
+            route: {
+              push: "detail",
+              params: {
+                id: cleanArgId(openArgs.id),
+                ...openArgs.slug ? { slug: String(openArgs.slug).slice(0, 128) } : {}
+              }
+            }
+          } : {};
           return {
+            ...fallbackPush,
             state: {
+              ...isCf ? { cfExpired: true } : {},
               detail: {
                 loading: false,
                 errorKind: kind,
                 errorMessage: buildUserMessage(kind, kinoCode),
+                slug: openArgs.slug || null,
                 item: null,
                 episodes: []
               }
@@ -2364,6 +2738,7 @@ var screenEvent = withScreenMiddleware(
           tab: state.tab || "home",
           category,
           loading: false,
+          cfExpired: false,
           errorKind: null,
           errorMessage: null,
           items: { ...state.items || {}, [category]: items }
@@ -2377,10 +2752,20 @@ var screenEvent = withScreenMiddleware(
     if (name === "selectCategory" || name === "retry") {
       const category = name === "selectCategory" && (value === "discover" || value === "schedule" || value === "trending") ? value : state.category || "trending";
       if (route?.name === "detail") {
-        const currentId = state.detail?.item?.id || route?.args?.id || route?.params?.id;
+        const openArgs = resolveOpenArgs(route);
+        const currentId = state.detail?.item?.id || openArgs.id || parseRef(openArgs.ref).id;
+        const currentSlug = state.detail?.slug || parseRef(state.detail?.item?.ref).slug || openArgs.slug || parseRef(openArgs.ref).slug;
         if (currentId) {
-          const detail = await loadDetailFromArgs({ id: currentId, slug: state.detail?.item?.title }, ctx);
-          return { state: { detail } };
+          const detail = await loadDetailFromArgs(
+            {
+              id: currentId,
+              slug: currentSlug,
+              ref: state.detail?.item?.ref || openArgs.ref,
+              title: state.detail?.item?.title
+            },
+            ctx
+          );
+          return { state: { detail, cfExpired: false } };
         }
       }
       const items = await loadCategoryData(category, ctx);
@@ -2388,6 +2773,7 @@ var screenEvent = withScreenMiddleware(
         state: {
           category,
           loading: false,
+          cfExpired: false,
           errorKind: null,
           errorMessage: null,
           items: { ...state.items || {}, [category]: items }
@@ -2398,11 +2784,36 @@ var screenEvent = withScreenMiddleware(
       const detailArgs = typeof arg === "string" ? { ref: arg } : arg || {};
       const detail = await loadDetailFromArgs(detailArgs, ctx);
       return {
-        route: { push: "detail", params: { id: detail.item.id } },
-        state: { detail }
+        route: {
+          push: "detail",
+          params: {
+            id: detail.item.id,
+            slug: detail.slug,
+            ref: detail.item.ref
+          }
+        },
+        state: { detail, cfExpired: false }
       };
     }
     if (name === "back") {
+      const category = state.category || "trending";
+      if (!Array.isArray(state.items?.[category]) || state.items[category].length === 0) {
+        try {
+          const items = await loadCategoryData(category, ctx);
+          return {
+            route: { pop: true },
+            state: {
+              loading: false,
+              cfExpired: false,
+              errorKind: null,
+              errorMessage: null,
+              items: { ...state.items || {}, [category]: items }
+            }
+          };
+        } catch {
+          return { route: { pop: true } };
+        }
+      }
       return { route: { pop: true } };
     }
     if (name === "clearSearch") {
@@ -2431,6 +2842,7 @@ var screenEvent = withScreenMiddleware(
             tab: "search",
             searchQuery: q,
             searching: false,
+            cfExpired: false,
             searchErrorKind: null,
             searchErrorMessage: null,
             searchResults: res.items
@@ -2444,6 +2856,7 @@ var screenEvent = withScreenMiddleware(
             tab: "search",
             searchQuery: q,
             searching: false,
+            ...kind === ERROR_KIND.CLOUDFLARE_CHALLENGE ? { cfExpired: true } : {},
             searchErrorKind: kind,
             searchErrorMessage: buildUserMessage(kind, kinoCode)
           }
@@ -2452,19 +2865,62 @@ var screenEvent = withScreenMiddleware(
     }
     if (name === "verifySession") {
       const outcome = await runVerifySession("screen");
+      const manualUaCleared = outcome.ok && outcome.clearManualUa ? { config: { userAgent: "" } } : {};
       return {
         toast: outcome.message,
-        ...outcome.ok ? { state: { errorKind: null, errorMessage: null } } : {}
+        ...manualUaCleared,
+        ...outcome.ok ? {
+          state: {
+            cfExpired: false,
+            errorKind: null,
+            errorMessage: null,
+            searchErrorKind: null,
+            searchErrorMessage: null
+          }
+        } : {}
       };
     }
     if (name === "sessionVerified") {
+      markSessionExpired(false);
+      const clearManualConfig = (() => {
+        try {
+          if (typeof kino !== "undefined" && kino.config && String(kino.config.get("userAgent") || "").trim()) {
+            return { config: { userAgent: "" } };
+          }
+        } catch {
+        }
+        return {};
+      })();
+      if (route?.name === "detail") {
+        const openArgs = resolveOpenArgs(route);
+        const currentId = state.detail?.item?.id || openArgs.id;
+        if (currentId) {
+          const detail = await loadDetailFromArgs(
+            {
+              id: currentId,
+              slug: state.detail?.slug || openArgs.slug,
+              ref: state.detail?.item?.ref || openArgs.ref
+            },
+            ctx
+          );
+          return {
+            ...clearManualConfig,
+            state: { detail, cfExpired: false },
+            toast: isEnglish() ? "Session saved. Title updated." : "Sesión guardada. Ficha actualizada."
+          };
+        }
+      }
       const category = state.category || "trending";
       const items = await loadCategoryData(category, ctx);
       return {
+        ...clearManualConfig,
         state: {
           loading: false,
+          cfExpired: false,
           errorKind: null,
           errorMessage: null,
+          searchErrorKind: null,
+          searchErrorMessage: null,
           items: { ...state.items || {}, [category]: items }
         },
         toast: isEnglish() ? "Session saved. Catalog updated." : "Sesión guardada. Catálogo actualizado."
@@ -2487,13 +2943,16 @@ var screenEvent = withScreenMiddleware(
     return null;
   },
   (_err, info, payload) => {
+    const isCf = info.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE;
     if (payload?.route?.name === "detail") {
       return {
         state: {
+          ...isCf ? { cfExpired: true } : {},
           detail: {
             loading: false,
             errorKind: info.kind,
             errorMessage: info.message,
+            slug: payload?.state?.detail?.slug || null,
             item: payload?.state?.detail?.item || null,
             episodes: payload?.state?.detail?.episodes || []
           }
@@ -2503,6 +2962,7 @@ var screenEvent = withScreenMiddleware(
     return {
       state: {
         loading: false,
+        ...isCf ? { cfExpired: true } : {},
         errorKind: info.kind,
         errorMessage: info.message
       }

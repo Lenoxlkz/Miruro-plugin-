@@ -106,13 +106,13 @@ const ENDPOINTS = [
     route: "/info/{id}/{slug}/__data.json",
     format: "SvelteKit devalue",
     uso: "episodes · meta · detail",
-    detalle: "Ficha completa, sinopsis limpia, IDs TMDB/IMDb y listado de episodios.",
+    detalle: "Ficha completa, sinopsis limpia, navegación directa desde open.screen y episodios.",
   },
   {
     route: "/watch/{id}/{slug}/__data.json",
     format: "SvelteKit devalue",
     uso: "resolve · download",
-    detalle: "Streams HLS/MP4, subtítulos, tiempos de intro y alternativa SUB/DUB.",
+    detalle: "Validación estricta, redirecciones multi-salto, streams HLS/MP4 y subtítulos.",
   },
   {
     route: "/api/source-status",
@@ -210,7 +210,7 @@ export default function PluginInspector() {
   };
 
   const currentView = bundle?.views?.[device]?.[lang]?.[viewKey] || null;
-  const bundleKb = bundle ? (bundle.pluginBytes / 1024).toFixed(1) : "88.1";
+  const bundleKb = bundle ? (bundle.pluginBytes / 1024).toFixed(1) : "102.5";
 
   return (
     <div className="min-h-screen bg-slate-50 text-slate-900">
@@ -485,9 +485,14 @@ export default function PluginInspector() {
               </h2>
             </div>
             <p className="mb-4 text-sm text-slate-600">
-              Cada endpoint pasa por <code className="font-mono text-slate-800">httpGetJson</code>{" "}
-              (con reintento único en 502/503/504 y detección de desafío Cloudflare) y el middleware
-              centralizado limpia cookies, tokens y búsquedas en los logs.
+              Cada petición pasa por <code className="font-mono text-slate-800">httpGetJson</code>{" "}
+              con reintentos automáticos en <strong>429/503</strong> (respetando{" "}
+              <code className="font-mono text-slate-800">Retry-After</code>), fallo inmediato sin
+              reintentos ante <strong>403</strong> de Cloudflare, cabeceras{" "}
+              <code className="font-mono text-slate-800">Referer</code>/
+              <code className="font-mono text-slate-800">Cookie</code> limitadas a{" "}
+              <code className="font-mono text-slate-800">miruro.cx</code> sin{" "}
+              <code className="font-mono text-slate-800">Origin</code> en GET y logs sin secretos.
             </p>
             <div className="overflow-x-auto">
               <table className="w-full text-left text-xs">
@@ -615,11 +620,13 @@ export default function PluginInspector() {
                 Verifica acceso si Miruro pide validación
               </h3>
               <p className="text-xs leading-relaxed text-slate-600">
-                Si Miruro responde con desafío Cloudflare (HTTP 403), toca{" "}
-                <strong>Verificar sesión</strong> dentro del tablero de Miruro o en{" "}
-                <strong>Ajustes del plugin</strong> para resolverlo en el navegador visual de Kino
-                (teléfono) o pega tu <code className="font-mono">cf_clearance</code> desde Ajustes si
-                usas Android TV.
+                Si Miruro pide verificación o las cookies caducan, verás un aviso arriba en pantalla
+                y en Ajustes. Al abrir la ventana web (Chrome 140 sin <code className="font-mono">Origin</code>{" "}
+                en GET ni autocierre prematuro), espera a que cargue la portada y pulsa{" "}
+                <strong>Listo</strong> para guardar <code className="font-mono">cf_clearance</code>,{" "}
+                <code className="font-mono">__cf_bm</code>,{" "}
+                <code className="font-mono">XSRF-TOKEN</code> y{" "}
+                <code className="font-mono">miruro_session</code> (hasta 1,500 caracteres).
               </p>
               <span className="inline-flex items-center gap-1.5 text-xs font-medium text-slate-700">
                 <PlayCircle className="h-3.5 w-3.5 text-indigo-600" aria-hidden="true" />

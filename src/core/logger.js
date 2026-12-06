@@ -84,7 +84,7 @@ function emitToKino(level, line) {
 // Kino may start a fresh runtime for each call, so the in-memory ring can be empty when the settings tab
 // draws. Warnings and errors are also kept, short, in the plugin's storage (last 12).
 const ISSUES_KEY = "miruro_diag_issues";
-function persistIssue(level, op, message, meta) {
+export function persistIssue(level, op, message, meta) {
   try {
     if (typeof kino === "undefined" || !kino.storage) return;
     const metaText = Object.keys(meta || {})
@@ -100,7 +100,7 @@ function persistIssue(level, op, message, meta) {
       list = [];
     }
     list.push(line);
-    kino.storage.set(ISSUES_KEY, JSON.stringify(list.slice(-12)));
+    kino.storage.set(ISSUES_KEY, JSON.stringify(list.slice(-20)));
   } catch {
     // diagnostics never break a call
   }

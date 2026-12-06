@@ -3,7 +3,7 @@
 
 import { httpGetJson, BASE_URL, getImageHeaders } from "../core/http.js";
 import { MiruroError, ERROR_KIND } from "../core/errors.js";
-import { logger } from "../core/logger.js";
+import { logger, isEnglish } from "../core/logger.js";
 import { decodeSvelteKitData } from "./sveltekit.js";
 
 const CACHE_TTL_MS = 5 * 60 * 1000;
@@ -187,7 +187,12 @@ export function normalizeAnimeItem(raw, extra = {}) {
   const format = String(raw.format || "TV").toUpperCase();
   const kind = format === "MOVIE" ? "movie" : "series";
 
-  const ext = raw.external_ids && typeof raw.external_ids === "object" ? raw.external_ids : {};
+  const ext =
+    raw.external_ids && typeof raw.external_ids === "object"
+      ? raw.external_ids
+      : raw.externalIds && typeof raw.externalIds === "object"
+        ? raw.externalIds
+        : {};
   const tmdb =
     (Number.isInteger(raw.tmdb) && raw.tmdb > 0 ? raw.tmdb : 0) ||
     extractFirstPositiveInt(ext.tmdb_tv) ||
@@ -201,19 +206,25 @@ export function normalizeAnimeItem(raw, extra = {}) {
   if (tmdb > 0) ids.tmdb = tmdb;
   if (imdb) ids.imdb = imdb;
 
-  const scoreRaw = typeof raw.average_score === "number" ? raw.average_score : Number(raw.score || 0);
+  const scoreRaw =
+    typeof raw.average_score === "number"
+      ? raw.average_score
+      : typeof raw.averageScore === "number"
+        ? raw.averageScore
+        : Number(raw.score || 0);
   const rating =
     scoreRaw > 0 && scoreRaw <= 100
       ? Math.round((scoreRaw > 10 ? scoreRaw / 10 : scoreRaw) * 10) / 10
       : null;
 
-  const yearNum = Number(raw.season_year || raw.year || 0);
+  const yearNum = Number(raw.season_year || raw.seasonYear || raw.year || 0);
   const year = yearNum >= 1950 && yearNum <= 2100 ? String(yearNum) : undefined;
 
   const badges = [];
   if (format) badges.push(format);
-  if (raw.episode_counts?.sub) badges.push(`SUB ${raw.episode_counts.sub}`);
-  if (raw.episode_counts?.dub) badges.push(`DUB ${raw.episode_counts.dub}`);
+  const counts = raw.episode_counts || raw.episodeCounts || null;
+  if (counts?.sub) badges.push(`SUB ${counts.sub}`);
+  if (counts?.dub) badges.push(`DUB ${counts.dub}`);
 
   const genres = Array.isArray(raw.genres)
     ? raw.genres
@@ -223,8 +234,10 @@ export function normalizeAnimeItem(raw, extra = {}) {
     : [];
 
   const overview = stripHtml(raw.description || raw.overview || "").slice(0, 1200);
-  const poster = pickHttpsUrl(raw.cover_url || raw.poster || raw.image || raw.coverImage?.large);
-  const backdrop = pickHttpsUrl(raw.banner_url || raw.background_url || raw.backdrop || poster);
+  const poster = pickHttpsUrl(raw.cover_url || raw.coverUrl || raw.poster || raw.image || raw.coverImage?.large);
+  const backdrop = pickHttpsUrl(
+    raw.banner_url || raw.background_url || raw.backdropUrl || raw.bannerUrl || raw.backdrop || poster,
+  );
   const posterHeaders = poster ? getImageHeaders(poster) : undefined;
 
   const item = {
@@ -243,7 +256,7 @@ export function normalizeAnimeItem(raw, extra = {}) {
       ? { runtimeMinutes: raw.episode_duration_minutes }
       : {}),
     ...(Object.keys(ids).length ? { ids } : {}),
-    ...(badges.length ? { badges: badges.slice(0, 4) } : {}),
+    ...(badges.length ? { badges: badges.slice(0, 3).map((b) => String(b).slice(0, 20)) } : {}),
     ...(raw.is_adult === true ? { adult: true } : {}),
     ...extra,
   };
@@ -323,6 +336,7 @@ function looksLikeAnimeEntry(x) {
     typeof x.name === "string"
   ) && (
     typeof x.cover_url === "string" ||
+    typeof x.coverUrl === "string" ||
     typeof x.poster === "string" ||
     typeof x.image === "string" ||
     typeof x.format === "string" ||
@@ -380,25 +394,57 @@ export function extractAnimeListFromNodes(mergedOrNodes, limit = 40) {
   return out;
 }
 
-export async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor = "" } = {}, ctx = {}) {
+/**
+ * Search. The site's own /search page loads its results server-side: /search/__data.json?q=&cursor= answers
+ * { mode, items: [anime], nextCursor, hasMore, limit, filters }. The JSON API /api/search/browse sits behind a
+ * stricter Cloudflare rule, so it is only the fallback.
+ */
+export async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor = "", sort = "" } = {}, ctx = {}) {
   await null;
+  const query = String(q || "").trim().slice(0, 200);
   const params = new URLSearchParams();
-  if (q) params.set("q", String(q).trim().slice(0, 200));
-  params.set("limit", String(Math.min(40, Math.max(1, Number(limit) || 20))));
-  params.set("type", type || "ANIME");
+  if (query) params.set("q", query);
   if (cursor) params.set("cursor", String(cursor));
+  if (sort) params.set("sort", String(sort));
+  params.set("x-sveltekit-invalidated", "01");
 
-  const data = await httpGetJson(`/api/search/browse?${params.toString()}`, {
-    op: ctx.op || "search",
-    corrId: ctx.corrId,
-    shape: SHAPE_SEARCH_BROWSE,
-  });
+  let pageErr = null;
+  try {
+    const decoded = await fetchSvelteKitPage(`/search/__data.json?${params.toString()}`, { ...ctx, op: ctx.op || "search" });
+    const data = decoded.merged || {};
+    if (Array.isArray(data.items)) {
+      const items = data.items.map((x) => normalizeAnimeItem(x)).filter(Boolean);
+      return {
+        items,
+        next: data.hasMore && typeof data.nextCursor === "string" && data.nextCursor ? data.nextCursor : null,
+      };
+    }
+    pageErr = new MiruroError("unavailable", ERROR_KIND.VALIDATION_ERROR, "search page without items");
+  } catch (err) {
+    if (err instanceof MiruroError && err.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) throw err;
+    pageErr = err;
+    logger.warn(ctx.op || "search", ctx.corrId || "-", "search_page_failed", { code: String(err?.kind || err?.code || "error") });
+  }
 
-  const items = Array.isArray(data?.data) ? data.data.map((x) => normalizeAnimeItem(x)).filter(Boolean) : [];
-  return {
-    items,
-    next: data?.has_more && data?.next_cursor ? String(data.next_cursor) : null,
-  };
+  try {
+    const apiParams = new URLSearchParams();
+    if (query) apiParams.set("q", query);
+    apiParams.set("limit", String(Math.min(40, Math.max(1, Number(limit) || 20))));
+    apiParams.set("type", type || "ANIME");
+    if (cursor) apiParams.set("cursor", String(cursor));
+    const data = await httpGetJson(`/api/search/browse?${apiParams.toString()}`, {
+      op: ctx.op || "search",
+      corrId: ctx.corrId,
+      shape: SHAPE_SEARCH_BROWSE,
+    });
+    const items = Array.isArray(data?.data) ? data.data.map((x) => normalizeAnimeItem(x)).filter(Boolean) : [];
+    return {
+      items,
+      next: data?.has_more && data?.next_cursor ? String(data.next_cursor) : null,
+    };
+  } catch (apiErr) {
+    throw pageErr || apiErr;
+  }
 }
 
 function buildSvelteKitRedirectPath(loc, prevPath) {
@@ -481,15 +527,48 @@ export async function fetchSvelteKitPage(path, ctx = {}, maxRedirects = 3, seenP
   };
 }
 
+/**
+ * Discover: /discover/__data.json answers { lens: {id,label,tagline}, spotlights: [camelCase anime], picks: [anime] }.
+ * Miruro has been moving this page around, so when it is gone (404) or empty the row falls back to the most popular
+ * titles from /search?sort=-popularity.
+ */
 export async function fetchDiscover(ctx = {}) {
   await null;
   const cached = readCache("discover");
   if (cached) return cached;
 
-  const decoded = await fetchSvelteKitPage("/discover/__data.json?x-sveltekit-invalidated=01", ctx);
-  const items = extractAnimeListFromNodes(decoded.merged, 36);
-  const result = { items, raw: decoded.merged };
-  if (items.length > 0) writeCache("discover", result);
+  let items = [];
+  let label = "";
+  try {
+    const decoded = await fetchSvelteKitPage("/discover/__data.json?x-sveltekit-invalidated=01", ctx);
+    const data = decoded.merged || {};
+    const seen = new Set();
+    const lists = [data.spotlights, data.picks];
+    for (const list of lists) {
+      if (!Array.isArray(list)) continue;
+      for (const raw of list) {
+        const it = normalizeAnimeItem(raw);
+        if (it && !seen.has(it.id)) {
+          seen.add(it.id);
+          items.push(it);
+        }
+      }
+    }
+    if (items.length === 0) items = extractAnimeListFromNodes(data, 36);
+    if (data.lens && typeof data.lens.label === "string") label = data.lens.label.slice(0, 60);
+  } catch (err) {
+    // A Cloudflare challenge blocks every page alike: report it instead of asking another page.
+    if (err instanceof MiruroError && err.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) throw err;
+    logger.warn(ctx.op || "discover", ctx.corrId || "-", "discover_failed", { code: String(err?.kind || err?.code || "error") });
+  }
+
+  if (items.length === 0) {
+    const popular = await searchBrowse({ sort: "-popularity", limit: 24 }, ctx);
+    items = popular.items;
+  }
+
+  const result = { items: items.slice(0, 40), label };
+  if (result.items.length > 0) writeCache("discover", result);
   return result;
 }
 
@@ -510,15 +589,62 @@ export async function fetchTrending({ season = "", year = "" } = {}, ctx = {}) {
   return result;
 }
 
-export async function fetchSchedule(ctx = {}) {
+function relativeAiring(airingAt, now) {
+  const diff = airingAt - now;
+  const abs = Math.abs(diff);
+  const unit = abs >= 86400 ? `${Math.round(abs / 86400)} d` : abs >= 3600 ? `${Math.round(abs / 3600)} h` : `${Math.max(1, Math.round(abs / 60))} min`;
+  if (isEnglish()) return diff >= 0 ? `in ${unit}` : `${unit} ago`;
+  return diff >= 0 ? `en ${unit}` : `hace ${unit}`;
+}
+
+/**
+ * Airing schedule: /schedule/__data.json?week=&track= answers { entries: [{ id, airingAt (unix s), episode,
+ * track: "sub"|"dub"|"raw", media: anime }], weekStart, weekOffset, now, track }. The row lists each show once,
+ * at its next sub or dub episode from about 12 h ago on, with "EP n" and when it airs as chips.
+ */
+export async function fetchSchedule(ctx = {}, { week = 0 } = {}) {
   await null;
-  const cached = readCache("schedule");
+  const cacheKey = `schedule_${week}`;
+  const cached = readCache(cacheKey);
   if (cached) return cached;
 
-  const decoded = await fetchSvelteKitPage("/schedule/__data.json?x-sveltekit-invalidated=01", ctx);
-  const items = extractAnimeListFromNodes(decoded.merged, 36);
-  const result = { items, raw: decoded.merged };
-  if (items.length > 0) writeCache("schedule", result);
+  const params = new URLSearchParams({ "x-sveltekit-invalidated": "01" });
+  if (week) params.set("week", String(week));
+  const decoded = await fetchSvelteKitPage(`/schedule/__data.json?${params.toString()}`, ctx);
+  const data = decoded.merged || {};
+  let items = [];
+
+  if (Array.isArray(data.entries)) {
+    const now = Number(data.now) > 0 ? Number(data.now) : Math.floor(Date.now() / 1000);
+    const entries = data.entries
+      .filter((e) => e && e.media && Number(e.airingAt) > 0)
+      .map((e) => ({ ...e, airingAt: Number(e.airingAt) }))
+      .sort((a, b) => a.airingAt - b.airingAt);
+    // "raw" (untranslated) episodes have nothing to play in sub or dub, so they are left out.
+    const playable = entries.filter((e) => e.track === "sub" || e.track === "dub");
+    const from = now - 12 * 3600;
+    const upcoming = playable.filter((e) => e.airingAt >= from);
+    const pool = upcoming.length ? upcoming : playable;
+    const best = new Map();
+    for (const e of pool) {
+      if (!best.has(e.media.id)) best.set(e.media.id, e);
+    }
+    const chosen = Array.from(best.values()).sort((a, b) => a.airingAt - b.airingAt);
+    for (const e of chosen) {
+      const ep = Number(e.episode) > 0 ? `EP ${e.episode}` : "";
+      const track = e.track === "dub" ? "DUB" : "SUB";
+      const it = normalizeAnimeItem(e.media);
+      if (!it) continue;
+      it.badges = [ep ? `${ep} · ${track}` : track, relativeAiring(e.airingAt, now)].map((b) => b.slice(0, 20));
+      items.push(it);
+      if (items.length >= 60) break;
+    }
+  } else {
+    items = extractAnimeListFromNodes(data, 36);
+  }
+
+  const result = { items };
+  if (items.length > 0) writeCache(cacheKey, result);
   return result;
 }
 

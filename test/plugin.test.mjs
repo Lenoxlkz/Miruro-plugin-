@@ -306,7 +306,7 @@ test("visualBrowser has no doneWhen auto-close, enforces Chrome 140 UA apart fro
   assert.deepEqual(capturedVisualOpts[0].storeAs.spill, ["cfCookie2", "cfCookie3"]);
 });
 
-test("clicking an anime via open.screen route.params opens /info/ detail and episodes emit go.play for /watch/", async () => {
+test("clicking an anime via open.screen route.params opens /info/ detail and episodes open the series in Kino", async () => {
   const { kino } = createKino(manifest, {
     fetchImpl: createFixtureFetch(),
   });
@@ -347,12 +347,14 @@ test("clicking an anime via open.screen route.params opens /info/ detail and epi
   });
   assert.equal(checked.dropped.length, 0);
 
-  // Verify play button & episode ListTile both contain valid go.play targeting /watch/
+  // Kino cannot go.play an own episode from a screen, so episodes open the series page in Kino (go.title).
   const detailNodes = checked.tree.body.children[0].children;
   const epTile = detailNodes.find((n) => n.key === "ep_1");
   assert.ok(epTile);
-  assert.equal(epTile.onTap.go.play.kind, "episode");
-  assert.equal(epTile.onTap.go.play.ref, "vtupV7d-fI4muvuKv11-3-_mTsTFvLjA::black-clover-season-2::1::sub");
+  assert.equal(epTile.onTap.go.play, undefined);
+  assert.equal(epTile.onTap.go.title.kind, "series");
+  assert.ok(epTile.onTap.go.title.ref.startsWith("vtupV7d-fI4muvuKv11-3-_mTsTFvLjA"));
+  assert.ok(!JSON.stringify(checked.tree).includes("playFirstEpisode"));
 });
 
 test("streamed /watch __data.json resolves Promise chunks into sourcesData", async () => {

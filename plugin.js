@@ -756,7 +756,8 @@ async function httpGetJson(path, options = {}) {
         path: pathOnly,
         status: resp.status,
         attempt,
-        ms
+        ms,
+        body: String(text || "").replace(/<[^>]*>/g, " ").replace(/\s+/g, " ").trim().slice(0, 70)
       });
       lastErr = new MiruroError(
         isRateLimited ? "rate_limited" : "unavailable",
@@ -1076,10 +1077,11 @@ function parseBrowseCardsFromHtml(html, limit = 40) {
   const out = [];
   const seen = /* @__PURE__ */ new Set();
   const text = String(html || "");
-  const re = /<a\b[^>]*href="(?:https:\/\/(?:www\.)?miruro\.cx)?\/(?:info|watch)\/([A-Za-z0-9_-]{6,64})\/([a-z0-9-]{1,200})[^"]*"[^>]*>/g;
+  const re = /<a\b[^>]*href="(?:https:\/\/(?:www\.)?miruro\.cx)?\/(?:info|watch)\/([A-Za-z0-9_-]{6,64})(?:\/([a-z0-9-]{1,200}))?[^"]*"[^>]*>/g;
   let m;
   while ((m = re.exec(text)) && out.length < limit) {
-    const [, id, slug] = m;
+    const id = m[1];
+    const slug = m[2] || "";
     if (seen.has(id)) continue;
     const rest = text.slice(re.lastIndex, re.lastIndex + 6e3);
     const end = rest.indexOf("</a>");
@@ -1093,7 +1095,7 @@ function parseBrowseCardsFromHtml(html, limit = 40) {
     seen.add(id);
     const item = normalizeAnimeItem({
       id,
-      slug,
+      slug: slug || slugifyTitle(title),
       title,
       poster: src ? decodeHtmlEntities(src[1]) : ""
     });
@@ -1109,19 +1111,30 @@ function canUseBrowserPage(ctx = {}) {
 }
 async function searchViaBrowserPage(query, ctx = {}) {
   const params = new URLSearchParams();
-  if (query) params.set("query", query);
+  if (query) params.set("q", query);
   const url = `${BASE_URL}/search${params.toString() ? `?${params.toString()}` : ""}`;
+  const t0 = Date.now();
   try {
     const page = await kino.browser.page(url, {
       timeoutMs: 12e3,
-      waitFor: 'href="/info/[A-Za-z0-9_-]{6,64}/'
+      waitFor: 'href="(?:https://[^"/]*)?/(?:info|watch)/[A-Za-z0-9_-]{6,64}'
     });
     const items = parseBrowseCardsFromHtml(page?.html || "", 40);
-    logger.info(ctx.op || "search", ctx.corrId || "-", "browser_page_search", { count: items.length });
+    logger.info(ctx.op || "search", ctx.corrId || "-", "browser_page_search", {
+      count: items.length,
+      status: page?.status,
+      ms: Date.now() - t0
+    });
+    if (!items.length) {
+      logger.warn(ctx.op || "search", ctx.corrId || "-", "browser_page_no_cards", {
+        htmlChars: String(page?.html || "").length,
+        links: (String(page?.html || "").match(/href="\/info\//g) || []).length
+      });
+    }
     return { items, next: null };
   } catch (err) {
     const code = String(err?.code || "unavailable");
-    logger.warn(ctx.op || "search", ctx.corrId || "-", "browser_page_failed", { code });
+    logger.warn(ctx.op || "search", ctx.corrId || "-", "browser_page_failed", { code, ms: Date.now() - t0 });
     throw new MiruroError(
       code === "blocked" ? "auth_required" : "unavailable",
       code === "blocked" ? ERROR_KIND.CLOUDFLARE_CHALLENGE : ERROR_KIND.NETWORK,
@@ -1133,25 +1146,35 @@ async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor = "", s
   await null;
   const query = String(q || "").trim().slice(0, 200);
   const params = new URLSearchParams();
-  if (query) params.set("query", query);
+  if (query) params.set("q", query);
   if (cursor) params.set("cursor", String(cursor));
   if (sort) params.set("sort", String(sort));
   params.set("x-sveltekit-invalidated", "01");
   let pageErr = null;
-  try {
-    const decoded = await fetchSvelteKitPage(`/search/__data.json?${params.toString()}`, { ...ctx, op: ctx.op || "search" });
-    const data = decoded.merged || {};
-    if (Array.isArray(data.items)) {
-      const items = data.items.map((x) => normalizeAnimeItem(x)).filter(Boolean);
-      return {
-        items,
-        next: data.hasMore && typeof data.nextCursor === "string" && data.nextCursor ? data.nextCursor : null
-      };
+  const plain = new URLSearchParams(params);
+  plain.delete("x-sveltekit-invalidated");
+  const variants = [params.toString(), plain.toString()];
+  for (const qs of variants) {
+    try {
+      const decoded = await fetchSvelteKitPage(`/search/__data.json?${qs}`, { ...ctx, op: ctx.op || "search" });
+      const data = decoded.merged || {};
+      if (Array.isArray(data.items)) {
+        const items = data.items.map((x) => normalizeAnimeItem(x)).filter(Boolean);
+        return {
+          items,
+          next: data.hasMore && typeof data.nextCursor === "string" && data.nextCursor ? data.nextCursor : null
+        };
+      }
+      pageErr = new MiruroError("unavailable", ERROR_KIND.VALIDATION_ERROR, "search page without items");
+      break;
+    } catch (err) {
+      pageErr = err;
+      logger.warn(ctx.op || "search", ctx.corrId || "-", "search_page_failed", {
+        code: String(err?.kind || err?.code || "error"),
+        variant: qs.includes("invalidated") ? "inv" : "plain"
+      });
+      if (!(err instanceof MiruroError && err.kind === ERROR_KIND.HTTP_ERROR && /HTTP 400/.test(String(err.message)))) break;
     }
-    pageErr = new MiruroError("unavailable", ERROR_KIND.VALIDATION_ERROR, "search page without items");
-  } catch (err) {
-    pageErr = err;
-    logger.warn(ctx.op || "search", ctx.corrId || "-", "search_page_failed", { code: String(err?.kind || err?.code || "error") });
   }
   if (!cursor && canUseBrowserPage(ctx)) {
     try {
@@ -2521,15 +2544,19 @@ function buildScheduleList(items, nowMs = Date.now()) {
       subtitle: `${ep} · ${a.track || "SUB"}`,
       subtitleEn: `${epEn} · ${a.track || "SUB"}`,
       ...poster ? {
+        // A fixed 48 dp thumbnail: without `w` the image takes the whole row (huge posters, text pushed aside).
         leading: {
           type: "Image",
           url: poster,
           aspect: "2:3",
+          fit: "cover",
+          w: 48,
+          radius: "small",
           alt: it.title,
           ...it.headers ? { headers: it.headers } : {}
         }
       } : {},
-      trailing: { type: "Text", time: a.at, timeFormat: "clock", style: "label", bold: true },
+      trailing: { type: "Text", time: a.at, timeFormat: "clock", style: "label", bold: true, maxLines: 1, minWidth: 64, textAlign: "end" },
       onTap: { event: "openDetail", arg: it.ref }
     });
   }

@@ -319,6 +319,170 @@ function withSettingsMiddleware(opName, handler, fallbackValue = null) {
   };
 }
 
+// src/api/sveltekit.js
+var MAX_DECODE_DEPTH = 28;
+var MAX_DATA_NODES = 12e3;
+function isPlainObject(v) {
+  return v !== null && typeof v === "object" && !Array.isArray(v);
+}
+function unflattenDevalueArray(table, resolvePromise = null) {
+  if (!Array.isArray(table) || table.length === 0) return null;
+  if (table.length > MAX_DATA_NODES) {
+    throw new Error(`devalue table too large (${table.length})`);
+  }
+  const memo = /* @__PURE__ */ new Map();
+  const visiting = /* @__PURE__ */ new Set();
+  function resolveRef(idx, depth) {
+    if (typeof idx !== "number" || !Number.isInteger(idx)) return idx;
+    if (idx === -1) return void 0;
+    if (idx === -2) return null;
+    if (idx === -3) return NaN;
+    if (idx === -4) return Infinity;
+    if (idx === -5) return -Infinity;
+    if (idx === -6) return -0;
+    if (idx < 0 || idx >= table.length) return void 0;
+    if (memo.has(idx)) return memo.get(idx);
+    if (visiting.has(idx) || depth > MAX_DECODE_DEPTH) return null;
+    visiting.add(idx);
+    const raw = table[idx];
+    const value = hydrateRaw(raw, idx, depth + 1);
+    visiting.delete(idx);
+    memo.set(idx, value);
+    return value;
+  }
+  function hydrateRaw(raw, selfIdx, depth) {
+    if (raw === null || raw === void 0) return raw;
+    if (typeof raw !== "object") return raw;
+    if (Array.isArray(raw)) {
+      if (raw.length >= 2 && typeof raw[0] === "string") {
+        const tag = raw[0];
+        if (tag === "Date" && typeof raw[1] === "string") return raw[1];
+        if (tag === "BigInt" && typeof raw[1] === "string") return raw[1];
+        if (tag === "RegExp") return String(raw[1] || "");
+        if (tag === "URL" || tag === "URLSearchParams") return typeof raw[1] === "string" ? raw[1] : "";
+        if (tag === "Object" && raw.length === 2) return resolveRef(raw[1], depth);
+        if (tag === "Promise" && raw.length === 2) {
+          if (typeof resolvePromise !== "function") return null;
+          const id = resolveRef(raw[1], depth);
+          return typeof id === "number" ? resolvePromise(id) : null;
+        }
+        if (tag === "null") {
+          const out = {};
+          memo.set(selfIdx, out);
+          for (let i = 1; i + 1 < raw.length; i += 2) {
+            if (typeof raw[i] === "string") out[raw[i]] = resolveRef(raw[i + 1], depth);
+          }
+          return out;
+        }
+        if (tag === "Set") {
+          const out = [];
+          memo.set(selfIdx, out);
+          for (let i = 1; i < raw.length; i++) {
+            out.push(resolveRef(raw[i], depth));
+          }
+          return out;
+        }
+        if (tag === "Map") {
+          const out = {};
+          memo.set(selfIdx, out);
+          for (let i = 1; i + 1 < raw.length; i += 2) {
+            const k = resolveRef(raw[i], depth);
+            const v = resolveRef(raw[i + 1], depth);
+            if (k !== void 0 && k !== null) out[String(k)] = v;
+          }
+          return out;
+        }
+      }
+      const arr = [];
+      if (selfIdx >= 0) memo.set(selfIdx, arr);
+      for (let i = 0; i < raw.length; i++) {
+        const entry = raw[i];
+        arr.push(typeof entry === "number" ? resolveRef(entry, depth) : hydrateRaw(entry, -1, depth + 1));
+      }
+      return arr;
+    }
+    if (isPlainObject(raw)) {
+      const obj = {};
+      if (selfIdx >= 0) memo.set(selfIdx, obj);
+      const keys = Object.keys(raw);
+      for (let i = 0; i < keys.length; i++) {
+        const k = keys[i];
+        const ref = raw[k];
+        obj[k] = typeof ref === "number" ? resolveRef(ref, depth) : hydrateRaw(ref, -1, depth + 1);
+      }
+      return obj;
+    }
+    return raw;
+  }
+  return resolveRef(0, 0);
+}
+function parseSvelteKitBody(text) {
+  const lines = String(text || "").split("\n");
+  let head = null;
+  const chunks = {};
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const obj = JSON.parse(line);
+    if (head === null) {
+      head = obj;
+      continue;
+    }
+    if (obj && obj.type === "chunk" && typeof obj.id === "number") chunks[obj.id] = obj;
+  }
+  if (head && typeof head === "object") {
+    Object.defineProperty(head, "__chunks", { value: chunks, enumerable: false });
+  }
+  return head;
+}
+function makePromiseResolver(chunks) {
+  const settled = {};
+  const pending = {};
+  function resolve2(id) {
+    if (Object.prototype.hasOwnProperty.call(settled, id)) return settled[id];
+    const c = chunks ? chunks[id] : null;
+    if (!c || c.error || pending[id]) return null;
+    pending[id] = true;
+    let v = null;
+    if (Array.isArray(c.data)) v = unflattenDevalueArray(c.data, resolve2);
+    else if (typeof c.data === "number" && c.data < 0) v = null;
+    settled[id] = v;
+    return v;
+  }
+  return resolve2;
+}
+function decodeSvelteKitData(payload) {
+  if (!payload || typeof payload !== "object") {
+    return { redirect: null, nodes: [], merged: {} };
+  }
+  if (payload.type === "redirect" && typeof payload.location === "string") {
+    return { redirect: payload.location, nodes: [], merged: {} };
+  }
+  const rawNodes = Array.isArray(payload.nodes) ? payload.nodes : [];
+  const decodedNodes = [];
+  const merged = {};
+  const resolvePromise = makePromiseResolver(payload.__chunks || null);
+  for (let i = 0; i < rawNodes.length; i++) {
+    const node = rawNodes[i];
+    if (!node || typeof node !== "object") continue;
+    if (node.type === "data" && Array.isArray(node.data)) {
+      const hydrated = unflattenDevalueArray(node.data, resolvePromise);
+      decodedNodes.push(hydrated);
+      if (isPlainObject(hydrated)) {
+        const keys = Object.keys(hydrated);
+        for (let j = 0; j < keys.length; j++) {
+          const k = keys[j];
+          if (hydrated[k] !== void 0) merged[k] = hydrated[k];
+        }
+      }
+    } else if (node.type === "data" && isPlainObject(node.data)) {
+      decodedNodes.push(node.data);
+      Object.assign(merged, node.data);
+    }
+  }
+  return { redirect: null, nodes: decodedNodes, merged };
+}
+
 // src/core/http.js
 var BASE_URL = "https://miruro.cx";
 var BROWSER_USER_AGENT = "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/140.0.0.0 Mobile Safari/537.36";
@@ -584,7 +748,7 @@ async function httpGetJson(path, options = {}) {
     }
     let data;
     try {
-      data = typeof resp.json === "function" ? await resp.json() : JSON.parse(text);
+      data = options.sveltekit ? parseSvelteKitBody(text) : JSON.parse(text);
     } catch {
       logger.error(op, corrId, "json_parse_error", { path: pathOnly, ms });
       throw new MiruroError("unavailable", ERROR_KIND.PARSE_ERROR, `Invalid JSON from ${pathOnly}`);
@@ -606,119 +770,6 @@ async function httpGetJson(path, options = {}) {
   throw lastErr || new MiruroError("unavailable", ERROR_KIND.NETWORK, `Failed ${pathOnly}`);
 }
 
-// src/api/sveltekit.js
-var MAX_DECODE_DEPTH = 28;
-var MAX_DATA_NODES = 12e3;
-function isPlainObject(v) {
-  return v !== null && typeof v === "object" && !Array.isArray(v);
-}
-function unflattenDevalueArray(table) {
-  if (!Array.isArray(table) || table.length === 0) return null;
-  if (table.length > MAX_DATA_NODES) {
-    throw new Error(`devalue table too large (${table.length})`);
-  }
-  const memo = /* @__PURE__ */ new Map();
-  const visiting = /* @__PURE__ */ new Set();
-  function resolveRef(idx, depth) {
-    if (typeof idx !== "number" || !Number.isInteger(idx)) return idx;
-    if (idx === -1) return void 0;
-    if (idx === -2) return null;
-    if (idx === -3) return NaN;
-    if (idx === -4) return Infinity;
-    if (idx === -5) return -Infinity;
-    if (idx === -6) return -0;
-    if (idx < 0 || idx >= table.length) return void 0;
-    if (memo.has(idx)) return memo.get(idx);
-    if (visiting.has(idx) || depth > MAX_DECODE_DEPTH) return null;
-    visiting.add(idx);
-    const raw = table[idx];
-    const value = hydrateRaw(raw, idx, depth + 1);
-    visiting.delete(idx);
-    memo.set(idx, value);
-    return value;
-  }
-  function hydrateRaw(raw, selfIdx, depth) {
-    if (raw === null || raw === void 0) return raw;
-    if (typeof raw !== "object") return raw;
-    if (Array.isArray(raw)) {
-      if (raw.length >= 2 && typeof raw[0] === "string") {
-        const tag = raw[0];
-        if (tag === "Date" && typeof raw[1] === "string") return raw[1];
-        if (tag === "BigInt" && typeof raw[1] === "string") return raw[1];
-        if (tag === "RegExp") return String(raw[1] || "");
-        if (tag === "Set") {
-          const out = [];
-          memo.set(selfIdx, out);
-          for (let i = 1; i < raw.length; i++) {
-            out.push(resolveRef(raw[i], depth));
-          }
-          return out;
-        }
-        if (tag === "Map") {
-          const out = {};
-          memo.set(selfIdx, out);
-          for (let i = 1; i + 1 < raw.length; i += 2) {
-            const k = resolveRef(raw[i], depth);
-            const v = resolveRef(raw[i + 1], depth);
-            if (k !== void 0 && k !== null) out[String(k)] = v;
-          }
-          return out;
-        }
-      }
-      const arr = [];
-      if (selfIdx >= 0) memo.set(selfIdx, arr);
-      for (let i = 0; i < raw.length; i++) {
-        const entry = raw[i];
-        arr.push(typeof entry === "number" ? resolveRef(entry, depth) : hydrateRaw(entry, -1, depth + 1));
-      }
-      return arr;
-    }
-    if (isPlainObject(raw)) {
-      const obj = {};
-      if (selfIdx >= 0) memo.set(selfIdx, obj);
-      const keys = Object.keys(raw);
-      for (let i = 0; i < keys.length; i++) {
-        const k = keys[i];
-        const ref = raw[k];
-        obj[k] = typeof ref === "number" ? resolveRef(ref, depth) : hydrateRaw(ref, -1, depth + 1);
-      }
-      return obj;
-    }
-    return raw;
-  }
-  return resolveRef(0, 0);
-}
-function decodeSvelteKitData(payload) {
-  if (!payload || typeof payload !== "object") {
-    return { redirect: null, nodes: [], merged: {} };
-  }
-  if (payload.type === "redirect" && typeof payload.location === "string") {
-    return { redirect: payload.location, nodes: [], merged: {} };
-  }
-  const rawNodes = Array.isArray(payload.nodes) ? payload.nodes : [];
-  const decodedNodes = [];
-  const merged = {};
-  for (let i = 0; i < rawNodes.length; i++) {
-    const node = rawNodes[i];
-    if (!node || typeof node !== "object") continue;
-    if (node.type === "data" && Array.isArray(node.data)) {
-      const hydrated = unflattenDevalueArray(node.data);
-      decodedNodes.push(hydrated);
-      if (isPlainObject(hydrated)) {
-        const keys = Object.keys(hydrated);
-        for (let j = 0; j < keys.length; j++) {
-          const k = keys[j];
-          if (hydrated[k] !== void 0) merged[k] = hydrated[k];
-        }
-      }
-    } else if (node.type === "data" && isPlainObject(node.data)) {
-      decodedNodes.push(node.data);
-      Object.assign(merged, node.data);
-    }
-  }
-  return { redirect: null, nodes: decodedNodes, merged };
-}
-
 // src/api/miruro.js
 var CACHE_TTL_MS = 5 * 60 * 1e3;
 var MAX_CACHE_KEYS = 20;
@@ -738,11 +789,6 @@ var SHAPE_SVELTEKIT_DATA = {
 };
 var SHAPE_WATCH_ENVELOPE = {
   type: "string"
-};
-var SHAPE_SOURCE_STATUS = {
-  status: "string",
-  progress_percent: { __opt: "number", __nullable: true },
-  available: "boolean"
 };
 function getPreferredAudio() {
   try {
@@ -1053,7 +1099,8 @@ async function fetchSvelteKitPage(path, ctx = {}, maxRedirects = 3, seenPaths = 
   const raw = await httpGetJson(path, {
     op: ctx.op || "sveltekit",
     corrId: ctx.corrId,
-    shape: ctx.strict ? SHAPE_WATCH_ENVELOPE : SHAPE_SVELTEKIT_DATA
+    shape: ctx.strict ? SHAPE_WATCH_ENVELOPE : SHAPE_SVELTEKIT_DATA,
+    sveltekit: true
   });
   const decoded = decodeSvelteKitData(raw);
   if (decoded.redirect && maxRedirects > 0) {
@@ -1311,20 +1358,6 @@ async function fetchWatch(id, slug, { ep = 1, audio = "sub" } = {}, ctx = {}) {
     watchUrl
   };
 }
-async function fetchSourceStatus({ id, n = 1, track = "sub" } = {}, ctx = {}) {
-  await null;
-  const params = new URLSearchParams({
-    id: String(id),
-    n: String(n),
-    track: track === "dub" ? "dub" : "sub"
-  });
-  return httpGetJson(`/api/source-status?${params.toString()}`, {
-    op: ctx.op || "sourceStatus",
-    corrId: ctx.corrId,
-    shape: SHAPE_SOURCE_STATUS,
-    retries: 0
-  });
-}
 
 // src/exports/catalog.js
 function filterItemsByQuery(items, q) {
@@ -1512,52 +1545,96 @@ var categories = withExportMiddleware("categories", async () => {
 });
 
 // src/exports/resolve.js
-var STREAM_URL_RE = /^https:\/\/[^\s"'<>]+(?:\.m3u8|\.mp4|\.mpd|\/playlist|\/master|manifest)/i;
-function collectWatchStreams(merged) {
-  const streams = [];
-  const subtitles = [];
-  let skip = null;
-  const visited = /* @__PURE__ */ new Set();
-  function walk(node, depth) {
-    if (!node || typeof node !== "object" || depth > 8) return;
-    if (visited.has(node)) return;
-    visited.add(node);
-    if (Array.isArray(node)) {
-      for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
-      return;
-    }
-    const candidateUrl = node.url || node.file || node.src || node.streamUrl || node.hls || node.link;
-    if (typeof candidateUrl === "string" && candidateUrl.startsWith("https://")) {
-      const lower = candidateUrl.toLowerCase();
-      const kind = String(node.kind || node.type || "").toLowerCase();
-      if (kind === "captions" || kind === "subtitles" || lower.endsWith(".vtt") || lower.endsWith(".srt") || lower.endsWith(".ass")) {
-        subtitles.push({
-          url: candidateUrl,
-          lang: String(node.lang || node.language || node.srclang || "en").slice(0, 12),
-          label: String(node.label || node.lang || "Subtitles").slice(0, 40)
-        });
-      } else if (STREAM_URL_RE.test(candidateUrl) || node.isM3U8 === true || lower.includes("m3u8") || lower.includes(".mp4")) {
-        streams.push({
-          url: candidateUrl,
-          label: String(node.quality || node.server || node.label || node.name || "Miruro").slice(0, 40),
-          headers: node.headers && typeof node.headers === "object" ? node.headers : void 0
-        });
-      }
-    }
-    if (!skip && node.intro && typeof node.intro === "object") {
-      const start = Number(node.intro.start);
-      const end = Number(node.intro.end);
-      if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
-        skip = { intro: { start: Math.floor(start), end: Math.floor(end) } };
-      }
-    }
-    const keys = Object.keys(node);
-    for (let i = 0; i < keys.length; i++) {
-      walk(node[keys[i]], depth + 1);
+var MAX_CANDIDATES = 8;
+function findSourcesData(merged, nodes) {
+  if (merged && merged.sourcesData && typeof merged.sourcesData === "object") return merged.sourcesData;
+  const list = Array.isArray(nodes) ? nodes : [];
+  for (let i = 0; i < list.length; i++) {
+    const n = list[i];
+    if (n && typeof n === "object" && n.sourcesData && typeof n.sourcesData === "object") return n.sourcesData;
+  }
+  return null;
+}
+function trackPlan(audio) {
+  return audio === "dub" ? ["dub", "sub", "ssub"] : ["sub", "ssub", "dub"];
+}
+function headerValue(h, name) {
+  if (!h || typeof h !== "object") return "";
+  const keys = Object.keys(h);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === name.toLowerCase() && typeof h[keys[i]] === "string") return h[keys[i]].trim();
+  }
+  return "";
+}
+function subtitleLang(s) {
+  const lang = String(s?.language || "").toLowerCase();
+  const label = String(s?.label || "").toLowerCase();
+  if (lang === "es" || lang === "spa" || lang.startsWith("es-") || label.includes("spanish") || label.includes("español")) return "es";
+  if (lang === "en" || lang === "eng" || lang.startsWith("en-") || label.includes("english")) return "en";
+  if (lang === "pt" || lang === "por" || lang.startsWith("pt-") || label.includes("portug")) return "pt";
+  return "";
+}
+function pickSubtitles(subs) {
+  if (!Array.isArray(subs)) return [];
+  const out = [];
+  const order = ["es", "en", "pt"];
+  for (let o = 0; o < order.length; o++) {
+    for (let i = 0; i < subs.length; i++) {
+      const s = subs[i];
+      const file = typeof s?.file === "string" ? s.file.trim() : "";
+      if (!file.startsWith("https://") || subtitleLang(s) !== order[o]) continue;
+      const lower = file.split("?")[0].toLowerCase();
+      out.push({ lang: order[o], url: file, format: lower.endsWith(".srt") ? "srt" : "vtt" });
+      if (out.length >= 6) return out;
     }
   }
-  walk(merged, 0);
-  return { streams, subtitles, skip };
+  return out;
+}
+function collectCandidates(sourcesData, audio) {
+  const tracks = Array.isArray(sourcesData?.tracks) ? sourcesData.tracks : [];
+  const order = Array.isArray(sourcesData?.providerOrder) ? sourcesData.providerOrder : [];
+  const rank = (p) => {
+    const i = order.indexOf(p?.provider);
+    return i === -1 ? order.length : i;
+  };
+  const seen = /* @__PURE__ */ new Set();
+  const out = [];
+  const plan = trackPlan(audio);
+  for (let t = 0; t < plan.length; t++) {
+    for (let i = 0; i < tracks.length; i++) {
+      const tr = tracks[i];
+      if (!tr || tr.track !== plan[t]) continue;
+      const providers = (Array.isArray(tr.providers) ? tr.providers.slice() : []).sort((a, b) => rank(a) - rank(b));
+      for (let p = 0; p < providers.length; p++) {
+        const prov = providers[p];
+        const subs = tr.track === "ssub" ? pickSubtitles(prov?.subtitles) : [];
+        const servers = Array.isArray(prov?.servers) ? prov.servers : [];
+        for (let s = 0; s < servers.length; s++) {
+          const srv = servers[s];
+          const streams = Array.isArray(srv?.streams) ? srv.streams : [];
+          for (let k = 0; k < streams.length; k++) {
+            const url = typeof streams[k]?.url === "string" ? streams[k].url.trim() : "";
+            const format = String(streams[k]?.format || "").toLowerCase();
+            if (!url.startsWith("https://") || format !== "hls" && format !== "mp4" || seen.has(url)) continue;
+            seen.add(url);
+            const headers = {};
+            const referer = headerValue(srv.headers, "Referer");
+            const origin = headerValue(srv.headers, "Origin");
+            if (referer) headers.Referer = referer;
+            if (origin) headers.Origin = origin;
+            out.push({
+              url,
+              mime: format === "hls" ? "application/x-mpegURL" : "video/mp4",
+              headers,
+              subtitles: subs,
+              label: `${tr.track.toUpperCase()} · ${String(prov?.provider || "miruro")} · ${String(srv?.server || "")}`.slice(0, 40)
+            });
+          }
+        }
+      }
+    }
+  }
+  return out;
 }
 function buildAudioAlternatives(id, slug, ep, currentAudio) {
   const otherAudio = currentAudio === "dub" ? "sub" : "dub";
@@ -1571,10 +1648,7 @@ function buildAudioAlternatives(id, slug, ep, currentAudio) {
 }
 function buildStreamHeaders(streamUrl, explicitHeaders, authHeaders) {
   if (explicitHeaders && typeof explicitHeaders === "object") {
-    const clean = { ...explicitHeaders };
-    delete clean.Origin;
-    delete clean.origin;
-    return clean;
+    return { ...explicitHeaders };
   }
   if (isMiruroHost(streamUrl)) {
     return {
@@ -1593,32 +1667,25 @@ var resolve = withExportMiddleware("resolve", async (ctx, ref, options = {}) => 
   const ep = parsed.ep || Number(options?.episode || 1) || 1;
   const audio = parsed.audio || getPreferredAudio();
   const watchData = await fetchWatch(parsed.id, parsed.slug, { ep, audio }, ctx);
-  try {
-    await fetchSourceStatus({ id: parsed.id, n: ep, track: audio }, ctx);
-  } catch (err) {
-    logger.warn("resolve", ctx.corrId, "source_status_skip", {
-      kind: err?.kind || "ERR"
-    });
-  }
-  const extracted = collectWatchStreams(watchData.merged);
   const authHeaders = getAuthHeaders(watchData.watchUrl);
-  if (extracted.streams.length > 0) {
-    const primary = extracted.streams[0];
-    const primaryHeaders = buildStreamHeaders(primary.url, primary.headers, authHeaders);
-    const rest = extracted.streams.slice(1, 5).map((s) => {
-      const hdrs = buildStreamHeaders(s.url, s.headers, authHeaders);
-      return {
-        url: s.url,
-        label: s.label,
-        ...hdrs ? { headers: hdrs } : {}
-      };
+  const sourcesData = findSourcesData(watchData.merged, watchData.nodes);
+  const candidates = sourcesData ? collectCandidates(sourcesData, audio).slice(0, MAX_CANDIDATES) : [];
+  logger.info("resolve", ctx.corrId, "sources", { ep, audio, candidates: candidates.length });
+  if (candidates.length > 0) {
+    const toStream = (c) => ({
+      url: c.url,
+      mime: c.mime,
+      label: c.label,
+      headers: { ...c.headers, ...authHeaders["User-Agent"] ? { "User-Agent": authHeaders["User-Agent"] } : {} }
     });
+    const primary = candidates[0];
     return {
-      url: primary.url,
-      ...primaryHeaders ? { headers: primaryHeaders } : {},
-      ...extracted.subtitles.length ? { subtitles: extracted.subtitles.slice(0, 10) } : {},
-      ...extracted.skip ? { skip: extracted.skip } : {},
-      alternatives: [...rest, ...buildAudioAlternatives(parsed.id, parsed.slug, ep, audio)]
+      ...toStream(primary),
+      ...primary.subtitles.length ? { subtitles: primary.subtitles } : {},
+      alternatives: [
+        ...candidates.slice(1).map(toStream),
+        ...buildAudioAlternatives(parsed.id, parsed.slug, ep, audio)
+      ]
     };
   }
   if (typeof kino !== "undefined" && kino.browser && typeof kino.browser.capture === "function") {
@@ -1632,13 +1699,15 @@ var resolve = withExportMiddleware("resolve", async (ctx, ref, options = {}) => 
       timeoutMs: 2e4,
       headers: captureHeaders
     });
-    const streamUrl = captured?.url || (Array.isArray(captured?.urls) ? captured.urls.find((u) => typeof u === "string" && u.startsWith("https://")) : null);
+    const media = Array.isArray(captured?.media) ? captured.media.find((m) => typeof m?.url === "string" && m.url.startsWith("https://")) : null;
+    const streamUrl = media ? media.url : null;
     if (streamUrl) {
-      const resolvedHeaders = buildStreamHeaders(streamUrl, captured.headers, authHeaders);
+      const resolvedHeaders = buildStreamHeaders(streamUrl, media.headers, authHeaders);
       return {
         url: streamUrl,
         ...resolvedHeaders ? { headers: resolvedHeaders } : {},
-        ...Array.isArray(captured.subtitles) && captured.subtitles.length ? { subtitles: captured.subtitles } : {},
+        ...media.mime ? { mime: media.mime } : {},
+        ...Array.isArray(captured.subtitles) && captured.subtitles.length ? { subtitles: captured.subtitles.slice(0, 10).map((s) => ({ lang: s.lang || "und", url: s.url })) } : {},
         alternatives: buildAudioAlternatives(parsed.id, parsed.slug, ep, audio)
       };
     }

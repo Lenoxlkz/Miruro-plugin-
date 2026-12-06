@@ -14,7 +14,7 @@ function isPlainObject(v) {
  *   -1 = undefined, -2 = null, -3 = NaN, -4 = Infinity, -5 = -Infinity, -6 = -0
  * Handles tagged tuples: ["Date", iso], ["Set", ...idx], ["Map", ...kv], ["BigInt", str], ["RegExp", src, flags]
  */
-export function unflattenDevalueArray(table) {
+export function unflattenDevalueArray(table, resolvePromise = null) {
   if (!Array.isArray(table) || table.length === 0) return null;
   if (table.length > MAX_DATA_NODES) {
     throw new Error(`devalue table too large (${table.length})`);
@@ -53,6 +53,23 @@ export function unflattenDevalueArray(table) {
         if (tag === "Date" && typeof raw[1] === "string") return raw[1];
         if (tag === "BigInt" && typeof raw[1] === "string") return raw[1];
         if (tag === "RegExp") return String(raw[1] || "");
+        if (tag === "URL" || tag === "URLSearchParams") return typeof raw[1] === "string" ? raw[1] : "";
+        if (tag === "Object" && raw.length === 2) return resolveRef(raw[1], depth);
+        // Streamed value: ["Promise", idx] where table[idx] is the chunk id a later NDJSON line settles.
+        if (tag === "Promise" && raw.length === 2) {
+          if (typeof resolvePromise !== "function") return null;
+          const id = resolveRef(raw[1], depth);
+          return typeof id === "number" ? resolvePromise(id) : null;
+        }
+        // Null-prototype object: ["null", key, ref, key, ref, ...]
+        if (tag === "null") {
+          const out = {};
+          memo.set(selfIdx, out);
+          for (let i = 1; i + 1 < raw.length; i += 2) {
+            if (typeof raw[i] === "string") out[raw[i]] = resolveRef(raw[i + 1], depth);
+          }
+          return out;
+        }
         if (tag === "Set") {
           const out = [];
           memo.set(selfIdx, out);
@@ -105,6 +122,50 @@ export function unflattenDevalueArray(table) {
  * - `{ type: "redirect", location: "/..." }` -> `{ redirect: location, nodes: [], merged: {} }`
  * - `{ type: "data", nodes: [...] }` -> `{ redirect: null, nodes: [...], merged: { ... } }`
  */
+/**
+ * Parses a raw `__data.json` body. SvelteKit streams pages with promises as NDJSON:
+ * line 1 is `{type:"data",nodes:[...]}` and each later line is `{type:"chunk",id,data}`
+ * settling one `["Promise", i]` value. Miruro's /watch page sends `episodesData` and
+ * `sourcesData` this way, so a plain JSON.parse of the body fails.
+ * Returns the head object with a non-enumerable `__chunks` map (id -> raw chunk).
+ */
+export function parseSvelteKitBody(text) {
+  const lines = String(text || "").split("\n");
+  let head = null;
+  const chunks = {};
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i].trim();
+    if (!line) continue;
+    const obj = JSON.parse(line);
+    if (head === null) {
+      head = obj;
+      continue;
+    }
+    if (obj && obj.type === "chunk" && typeof obj.id === "number") chunks[obj.id] = obj;
+  }
+  if (head && typeof head === "object") {
+    Object.defineProperty(head, "__chunks", { value: chunks, enumerable: false });
+  }
+  return head;
+}
+
+function makePromiseResolver(chunks) {
+  const settled = {};
+  const pending = {};
+  function resolve(id) {
+    if (Object.prototype.hasOwnProperty.call(settled, id)) return settled[id];
+    const c = chunks ? chunks[id] : null;
+    if (!c || c.error || pending[id]) return null;
+    pending[id] = true;
+    let v = null;
+    if (Array.isArray(c.data)) v = unflattenDevalueArray(c.data, resolve);
+    else if (typeof c.data === "number" && c.data < 0) v = null;
+    settled[id] = v;
+    return v;
+  }
+  return resolve;
+}
+
 export function decodeSvelteKitData(payload) {
   if (!payload || typeof payload !== "object") {
     return { redirect: null, nodes: [], merged: {} };
@@ -116,12 +177,13 @@ export function decodeSvelteKitData(payload) {
   const rawNodes = Array.isArray(payload.nodes) ? payload.nodes : [];
   const decodedNodes = [];
   const merged = {};
+  const resolvePromise = makePromiseResolver(payload.__chunks || null);
 
   for (let i = 0; i < rawNodes.length; i++) {
     const node = rawNodes[i];
     if (!node || typeof node !== "object") continue;
     if (node.type === "data" && Array.isArray(node.data)) {
-      const hydrated = unflattenDevalueArray(node.data);
+      const hydrated = unflattenDevalueArray(node.data, resolvePromise);
       decodedNodes.push(hydrated);
       if (isPlainObject(hydrated)) {
         const keys = Object.keys(hydrated);

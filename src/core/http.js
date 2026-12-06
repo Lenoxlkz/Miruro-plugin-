@@ -1,3 +1,4 @@
+import { parseSvelteKitBody } from "../api/sveltekit.js";
 // Centralized HTTP middleware over kino.fetch with Cloudflare 403 fast-fail,
 // automatic 429/503 retries (via kino.sleep), host-scoped headers (no Origin on GET),
 // split cookie assembly (up to 1,500 chars), and JSON shape validation.
@@ -316,7 +317,8 @@ export async function httpGetJson(path, options = {}) {
 
     let data;
     try {
-      data = typeof resp.json === "function" ? await resp.json() : JSON.parse(text);
+      // SvelteKit __data.json may be streamed NDJSON (head + promise chunks): never use resp.json() there.
+      data = options.sveltekit ? parseSvelteKitBody(text) : JSON.parse(text);
     } catch {
       logger.error(op, corrId, "json_parse_error", { path: pathOnly, ms });
       throw new MiruroError("unavailable", ERROR_KIND.PARSE_ERROR, `Invalid JSON from ${pathOnly}`);

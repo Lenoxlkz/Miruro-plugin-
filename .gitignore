@@ -1,0 +1,16 @@
+node_modules/
+.next/
+coverage/
+.DS_Store
+*.log
+.env*
+!.env.example
+.kino-storage.json
+.kino-cookies.json
+.kino-secrets.json
+.kino-notices.json
+.kino-files/
+sdk/config.json
+*.pem
+.kino-docs/
+.playwright-cli/

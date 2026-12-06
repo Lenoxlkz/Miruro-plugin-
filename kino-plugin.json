@@ -1,0 +1,129 @@
+{
+  "id": "miruro-anime",
+  "name": "Miruro Anime",
+  "version": "1.0.0",
+  "apiVersion": 6,
+  "entry": "plugin.js",
+  "description": "Catálogo de anime de Miruro con búsqueda, tendencias, estrenos, episodios y reproducción en subtitulado o doblaje.",
+  "author": "comunidad",
+  "homepage": "https://miruro.cx",
+  "icon": "icon.png",
+  "color": "#4F46E5",
+  "hosts": [
+    "miruro.cx",
+    "*.miruro.cx",
+    "s4.anilist.co"
+  ],
+  "streamHosts": "any",
+  "browser": true,
+  "capabilities": [
+    "search",
+    "home",
+    "browse",
+    "episodes",
+    "resolve",
+    "download",
+    "scopedSearch",
+    "meta"
+  ],
+  "categories": [
+    "anime"
+  ],
+  "discoverable": true,
+  "section": {
+    "label": "Miruro",
+    "labelEn": "Miruro"
+  },
+  "theme": {
+    "accent": "#4F46E5",
+    "onAccent": "#FFFFFF",
+    "background": "#0D1017",
+    "surface": "#161B26",
+    "highlight": "#A5B4FC"
+  },
+  "settings": [
+    {
+      "key": "repro",
+      "label": "Reproducción",
+      "type": "section",
+      "hint": "Elige el idioma de audio preferido al abrir un episodio."
+    },
+    {
+      "key": "audioPref",
+      "label": "Audio preferido",
+      "type": "select",
+      "default": "sub",
+      "options": [
+        { "value": "sub", "label": "Subtitulado (SUB)" },
+        { "value": "dub", "label": "Doblado (DUB)" }
+      ]
+    },
+    {
+      "key": "sesion",
+      "label": "Sesión y acceso",
+      "type": "section",
+      "hint": "Si Miruro solicita verificación de seguridad, inicia sesión desde la pantalla del plugin o pega tu cookie cf_clearance."
+    },
+    {
+      "key": "sessionStatus",
+      "label": "Estado de conexión",
+      "type": "status"
+    },
+    {
+      "key": "verifySession",
+      "label": "Verificar en navegador",
+      "type": "action"
+    },
+    {
+      "key": "cfCookie",
+      "label": "Cookie de sesión (cf_clearance)",
+      "type": "password",
+      "hint": "Opcional: pégala si usas TV o un Kino anterior"
+    },
+    {
+      "key": "userAgent",
+      "label": "User-Agent del navegador",
+      "type": "text",
+      "hint": "Opcional: el mismo navegador donde obtuviste la cookie"
+    },
+    {
+      "key": "clearSession",
+      "label": "Limpiar caché y cookies",
+      "type": "action",
+      "confirm": "¿Borrar las cookies guardadas y la caché local?"
+    }
+  ],
+  "recommends": [
+    "kinotvapp/kino-social"
+  ],
+  "enhancements": {
+    "14": {
+      "capabilities": ["screen"],
+      "screen": {
+        "label": "Miruro",
+        "labelEn": "Miruro",
+        "icon": "tv",
+        "menuOpens": "both",
+        "opensFrom": ["menu", "settings"],
+        "settingsButton": {
+          "label": "Abrir tablero Miruro",
+          "labelEn": "Open Miruro screen"
+        },
+        "settingsIn": "both"
+      }
+    },
+    "20": {
+      "consumes": {
+        "social": {
+          "repo": "kinotvapp/kino-social",
+          "door": "wall",
+          "calls": ["share"]
+        }
+      },
+      "visualBrowser": true,
+      "openFrom": {
+        "routes": ["detail"]
+      }
+    }
+  }
+}

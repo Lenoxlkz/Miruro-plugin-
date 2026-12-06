@@ -1,0 +1,221 @@
+{
+  "searchBrowse": {
+    "data": [
+      {
+        "id": "vtupV7d-fI4muvuKv11-3-_mTsTFvLjA",
+        "external_ids": {
+          "mal": [59712],
+          "imdb": ["tt3210000"],
+          "tvdb": [],
+          "anidb": [],
+          "kitsu": [],
+          "simkl": [],
+          "anilist": [182896],
+          "tmdb_tv": [248811],
+          "anisearch": [],
+          "livechart": [],
+          "anime_planet": [],
+          "animeschedule": [],
+          "animecountdown": [],
+          "animenewsnetwork": []
+        },
+        "title": {
+          "romaji": "Black Clover Season 2",
+          "english": "Black Clover Season 2",
+          "native": "ブラッククローバー"
+        },
+        "format": "TV",
+        "status": "RELEASING",
+        "source": "MANGA",
+        "country_of_origin": "JP",
+        "episode_count": 24,
+        "episode_counts": { "raw": 10, "sub": 10, "dub": 6 },
+        "episode_duration_minutes": 24,
+        "season": "FALL",
+        "season_year": 2026,
+        "average_score": 84,
+        "popularity": 91000,
+        "is_adult": false,
+        "description": "<p>Asta and Yuno push beyond their limits in the Clover Kingdom.</p>",
+        "cover_url": "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587-n1fmjVs4JOWd.jpg",
+        "cover_color": "#4F46E5",
+        "banner_url": "https://s4.anilist.co/file/anilistcdn/media/anime/banner/154587-2x.jpg",
+        "genres": ["Action", "Fantasy"]
+      }
+    ],
+    "next_cursor": "cursor-2",
+    "has_more": true
+  },
+  "trendingData": {
+    "type": "data",
+    "nodes": [
+      {
+        "type": "data",
+        "data": [
+          { "trending": 1 },
+          [2],
+          {
+            "id": 3,
+            "title": 4,
+            "format": 7,
+            "season_year": 8,
+            "average_score": 9,
+            "episode_count": 10,
+            "is_adult": 11,
+            "cover_url": 12,
+            "description": 13,
+            "external_ids": 14,
+            "genres": 16
+          },
+          "QKwpHmBDzrKNxymyVFkhmyJaB14Ohzw2",
+          { "romaji": 5, "english": 6, "native": -1 },
+          "Tensei shitara Slime Datta Ken",
+          "That Time I Got Reincarnated as a Slime",
+          "TV",
+          2024,
+          82,
+          24,
+          false,
+          "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587-n1fmjVs4JOWd.jpg",
+          "Rimuru builds Tempest with allies across the Jura Forest.",
+          { "tmdb_tv": 15 },
+          [19],
+          [17, 18],
+          "Adventure",
+          "Fantasy",
+          82684
+        ]
+      }
+    ]
+  },
+  "discoverData": {
+    "type": "data",
+    "nodes": [
+      {
+        "type": "data",
+        "data": [
+          { "featured": 1 },
+          [2],
+          {
+            "id": 3,
+            "title": 4,
+            "format": 6,
+            "season_year": 7,
+            "average_score": 8,
+            "is_adult": 9,
+            "cover_url": 10,
+            "external_ids": 11
+          },
+          "InJHQWYvjt72f8qOwEu8YbOQSnl0h89N",
+          { "romaji": 5, "english": 5, "native": -2 },
+          "Made in Abyss: Mezameru Shinpi",
+          "MOVIE",
+          2025,
+          88,
+          false,
+          "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587-n1fmjVs4JOWd.jpg",
+          { "tmdb_movie": 12 },
+          [13],
+          999123
+        ]
+      }
+    ]
+  },
+  "scheduleData": {
+    "type": "data",
+    "nodes": [
+      {
+        "type": "data",
+        "data": [
+          { "schedule": 1 },
+          [2],
+          {
+            "id": 3,
+            "title": 4,
+            "format": 6,
+            "season_year": 7,
+            "is_adult": 8,
+            "cover_url": 9
+          },
+          "LQXJam5fP-DmSAypJsYCaAmLk222jZ5v",
+          { "romaji": 5, "english": -1, "native": -2 },
+          "Sirotan",
+          "TV",
+          2026,
+          false,
+          "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587-n1fmjVs4JOWd.jpg"
+        ]
+      }
+    ]
+  },
+  "infoData": {
+    "type": "data",
+    "nodes": [
+      {
+        "type": "data",
+        "data": [
+          { "anime": 1, "episodes": 13 },
+          {
+            "id": 2,
+            "title": 3,
+            "format": 5,
+            "season_year": 6,
+            "average_score": 7,
+            "episode_count": 8,
+            "episode_duration_minutes": 24,
+            "is_adult": 9,
+            "description": 10,
+            "cover_url": 11,
+            "external_ids": 12
+          },
+          "vtupV7d-fI4muvuKv11-3-_mTsTFvLjA",
+          { "romaji": 4, "english": 4, "native": -2 },
+          "Black Clover Season 2",
+          "TV",
+          2026,
+          85,
+          2,
+          false,
+          "Asta returns for the next saga.",
+          "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx154587-n1fmjVs4JOWd.jpg",
+          { "tmdb_tv": 20 },
+          [14, 15],
+          { "number": 16, "title": 17 },
+          { "number": 18, "title": 19 },
+          1,
+          "El regreso del trébol",
+          2,
+          "Nueva alianza",
+          [21],
+          248811
+        ]
+      }
+    ]
+  },
+  "watchData": {
+    "type": "data",
+    "nodes": [
+      {
+        "type": "data",
+        "data": [
+          { "sources": 1, "subtitles": 4, "intro": 6 },
+          [2],
+          { "url": 3, "quality": 8, "isM3U8": true },
+          "https://cdn.miruro.cx/streams/ep10/master.m3u8",
+          [5],
+          { "url": 7, "lang": 9, "label": 10 },
+          { "start": 12, "end": 95 },
+          "https://cdn.miruro.cx/subs/ep10-es.vtt",
+          "1080p",
+          "es",
+          "Español"
+        ]
+      }
+    ]
+  },
+  "sourceStatus": {
+    "status": "ready",
+    "progress_percent": null,
+    "available": true
+  }
+}

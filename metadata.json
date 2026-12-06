@@ -1,0 +1,6 @@
+{
+  "name": "Miruro Kino Plugin Studio",
+  "description": "Plugin de Kino para Miruro con middleware de errores y logs, pantalla Flutter/TV, compartir en Kino Social e inspector de pruebas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

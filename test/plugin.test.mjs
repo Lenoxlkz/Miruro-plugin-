@@ -17,6 +17,8 @@ const ROOT = process.cwd();
 const rawManifestText = readFileSync(join(ROOT, "kino-plugin.json"), "utf8");
 const manifest = validateManifest(rawManifestText).manifest;
 const fixtures = JSON.parse(readFileSync(join(ROOT, "test/fixtures.json"), "utf8"));
+// Real miruro.cx wire shape: streamed NDJSON, sourcesData settled by a later {"type":"chunk"} line.
+const watchStreamBody = readFileSync(join(ROOT, "test/watch_stream.ndjson"), "utf8");
 
 function jsonResponse(body, status = 200, headers = {}) {
   const text = typeof body === "string" ? body : JSON.stringify(body);
@@ -74,7 +76,7 @@ function createFixtureFetch({
       if (watchRedirect && watchCalls === 1) {
         return jsonResponse(fixtures.watchRedirectData);
       }
-      return jsonResponse(fixtures.watchData);
+      return jsonResponse(watchStreamBody);
     }
     if (u.pathname === "/api/source-status") {
       return jsonResponse(fixtures.sourceStatus);
@@ -218,7 +220,10 @@ test("catalog uses tolerant validation while resolve handles /watch redirects an
   const resolvedRaw = await plugin.resolve("vtupV7d-fI4muvuKv11-3-_mTsTFvLjA::black-clover-season-2::2::dub");
   const resolvedChecked = checkOutput("resolve", resolvedRaw, manifest);
   assert.equal(resolvedChecked.drops.length, 0);
-  assert.equal(resolvedChecked.value.url, "https://cdn.miruro.cx/streams/ep10/master.m3u8");
+  assert.equal(resolvedChecked.value.url, "https://cdn.example/m/abc.m3u8");
+  assert.equal(resolvedChecked.value.mime, "application/x-mpegURL");
+  assert.equal(resolvedChecked.value.headers.Origin, "https://ultracloud.example", "CDN Origin header must be kept");
+  assert.equal(resolvedChecked.value.headers.Referer, "https://ultracloud.example/");
   assert.equal(seenWatchQueries.length, 2, "Should follow SvelteKit redirect on /watch/");
   assert.equal(seenWatchQueries[1].ep, "2", "Redirected /watch/ request must preserve ep param");
   assert.equal(seenWatchQueries[1].audio, "dub", "Redirected /watch/ request must preserve audio param");
@@ -353,4 +358,14 @@ test("clicking an anime via open.screen route.params opens /info/ detail and epi
   assert.ok(epTile);
   assert.equal(epTile.onTap.go.play.kind, "episode");
   assert.equal(epTile.onTap.go.play.ref, "vtupV7d-fI4muvuKv11-3-_mTsTFvLjA::black-clover-season-2::1::sub");
+});
+
+test("streamed /watch __data.json resolves Promise chunks into sourcesData", async () => {
+  const { parseSvelteKitBody } = await import("../src/api/sveltekit.js");
+  const decoded = decodeSvelteKitData(parseSvelteKitBody(watchStreamBody));
+  const src = decoded.merged.sourcesData;
+  assert.equal(src.tracks[0].track, "sub");
+  assert.equal(src.tracks[0].providers[0].provider, "sun");
+  assert.equal(src.tracks[0].providers[0].servers[0].streams[0].url, "https://cdn.example/m/abc.m3u8");
+  assert.equal(decoded.merged.episodesData.episodes[0].title, "Asteroid Blues");
 });

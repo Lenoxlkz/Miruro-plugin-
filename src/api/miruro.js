@@ -451,6 +451,7 @@ export async function fetchSvelteKitPage(path, ctx = {}, maxRedirects = 3, seenP
     op: ctx.op || "sveltekit",
     corrId: ctx.corrId,
     shape: ctx.strict ? SHAPE_WATCH_ENVELOPE : SHAPE_SVELTEKIT_DATA,
+    sveltekit: true,
   });
 
   const decoded = decodeSvelteKitData(raw);

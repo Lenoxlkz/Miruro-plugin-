@@ -7,65 +7,115 @@ import { logger } from "../core/logger.js";
 import { BASE_URL, getAuthHeaders, isMiruroHost } from "../core/http.js";
 import {
   fetchWatch,
-  fetchSourceStatus,
   getPreferredAudio,
   parseRef,
   encodeEpisodeRef,
 } from "../api/miruro.js";
 
-const STREAM_URL_RE = /^https:\/\/[^\s"'<>]+(?:\.m3u8|\.mp4|\.mpd|\/playlist|\/master|manifest)/i;
+const MAX_CANDIDATES = 8;
 
-function collectWatchStreams(merged) {
-  const streams = [];
-  const subtitles = [];
-  let skip = null;
-  const visited = new Set();
+/**
+ * Miruro's /watch page settles `sourcesData` as:
+ *   { tracks: [{ track: "ssub"|"sub"|"dub", providers: [{ provider, subtitles: [{language,label,file,default}],
+ *     servers: [{ server, headers: {Referer, Origin?}, streams: [{ url, format: "hls"|"mp4" }] }] }] }],
+ *     providerOrder: [...] }
+ * Servers with only an embed page (no streams) are iframe players and are skipped here.
+ * Each server's `headers` are what its CDN checks (one family answers 403 without Origin), so they are kept verbatim.
+ */
+function findSourcesData(merged, nodes) {
+  if (merged && merged.sourcesData && typeof merged.sourcesData === "object") return merged.sourcesData;
+  const list = Array.isArray(nodes) ? nodes : [];
+  for (let i = 0; i < list.length; i++) {
+    const n = list[i];
+    if (n && typeof n === "object" && n.sourcesData && typeof n.sourcesData === "object") return n.sourcesData;
+  }
+  return null;
+}
 
-  function walk(node, depth) {
-    if (!node || typeof node !== "object" || depth > 8) return;
-    if (visited.has(node)) return;
-    visited.add(node);
+function trackPlan(audio) {
+  return audio === "dub" ? ["dub", "sub", "ssub"] : ["sub", "ssub", "dub"];
+}
 
-    if (Array.isArray(node)) {
-      for (let i = 0; i < node.length; i++) walk(node[i], depth + 1);
-      return;
-    }
+function headerValue(h, name) {
+  if (!h || typeof h !== "object") return "";
+  const keys = Object.keys(h);
+  for (let i = 0; i < keys.length; i++) {
+    if (keys[i].toLowerCase() === name.toLowerCase() && typeof h[keys[i]] === "string") return h[keys[i]].trim();
+  }
+  return "";
+}
 
-    const candidateUrl = node.url || node.file || node.src || node.streamUrl || node.hls || node.link;
-    if (typeof candidateUrl === "string" && candidateUrl.startsWith("https://")) {
-      const lower = candidateUrl.toLowerCase();
-      const kind = String(node.kind || node.type || "").toLowerCase();
-      if (kind === "captions" || kind === "subtitles" || lower.endsWith(".vtt") || lower.endsWith(".srt") || lower.endsWith(".ass")) {
-        subtitles.push({
-          url: candidateUrl,
-          lang: String(node.lang || node.language || node.srclang || "en").slice(0, 12),
-          label: String(node.label || node.lang || "Subtitles").slice(0, 40),
-        });
-      } else if (STREAM_URL_RE.test(candidateUrl) || node.isM3U8 === true || lower.includes("m3u8") || lower.includes(".mp4")) {
-        streams.push({
-          url: candidateUrl,
-          label: String(node.quality || node.server || node.label || node.name || "Miruro").slice(0, 40),
-          headers: node.headers && typeof node.headers === "object" ? node.headers : undefined,
-        });
-      }
-    }
+function subtitleLang(s) {
+  const lang = String(s?.language || "").toLowerCase();
+  const label = String(s?.label || "").toLowerCase();
+  if (lang === "es" || lang === "spa" || lang.startsWith("es-") || label.includes("spanish") || label.includes("español")) return "es";
+  if (lang === "en" || lang === "eng" || lang.startsWith("en-") || label.includes("english")) return "en";
+  if (lang === "pt" || lang === "por" || lang.startsWith("pt-") || label.includes("portug")) return "pt";
+  return "";
+}
 
-    if (!skip && node.intro && typeof node.intro === "object") {
-      const start = Number(node.intro.start);
-      const end = Number(node.intro.end);
-      if (Number.isFinite(start) && Number.isFinite(end) && end > start) {
-        skip = { intro: { start: Math.floor(start), end: Math.floor(end) } };
-      }
-    }
-
-    const keys = Object.keys(node);
-    for (let i = 0; i < keys.length; i++) {
-      walk(node[keys[i]], depth + 1);
+function pickSubtitles(subs) {
+  if (!Array.isArray(subs)) return [];
+  const out = [];
+  const order = ["es", "en", "pt"];
+  for (let o = 0; o < order.length; o++) {
+    for (let i = 0; i < subs.length; i++) {
+      const s = subs[i];
+      const file = typeof s?.file === "string" ? s.file.trim() : "";
+      if (!file.startsWith("https://") || subtitleLang(s) !== order[o]) continue;
+      const lower = file.split("?")[0].toLowerCase();
+      out.push({ lang: order[o], url: file, format: lower.endsWith(".srt") ? "srt" : "vtt" });
+      if (out.length >= 6) return out;
     }
   }
+  return out;
+}
 
-  walk(merged, 0);
-  return { streams, subtitles, skip };
+function collectCandidates(sourcesData, audio) {
+  const tracks = Array.isArray(sourcesData?.tracks) ? sourcesData.tracks : [];
+  const order = Array.isArray(sourcesData?.providerOrder) ? sourcesData.providerOrder : [];
+  const rank = (p) => {
+    const i = order.indexOf(p?.provider);
+    return i === -1 ? order.length : i;
+  };
+  const seen = new Set();
+  const out = [];
+  const plan = trackPlan(audio);
+  for (let t = 0; t < plan.length; t++) {
+    for (let i = 0; i < tracks.length; i++) {
+      const tr = tracks[i];
+      if (!tr || tr.track !== plan[t]) continue;
+      const providers = (Array.isArray(tr.providers) ? tr.providers.slice() : []).sort((a, b) => rank(a) - rank(b));
+      for (let p = 0; p < providers.length; p++) {
+        const prov = providers[p];
+        const subs = tr.track === "ssub" ? pickSubtitles(prov?.subtitles) : [];
+        const servers = Array.isArray(prov?.servers) ? prov.servers : [];
+        for (let s = 0; s < servers.length; s++) {
+          const srv = servers[s];
+          const streams = Array.isArray(srv?.streams) ? srv.streams : [];
+          for (let k = 0; k < streams.length; k++) {
+            const url = typeof streams[k]?.url === "string" ? streams[k].url.trim() : "";
+            const format = String(streams[k]?.format || "").toLowerCase();
+            if (!url.startsWith("https://") || (format !== "hls" && format !== "mp4") || seen.has(url)) continue;
+            seen.add(url);
+            const headers = {};
+            const referer = headerValue(srv.headers, "Referer");
+            const origin = headerValue(srv.headers, "Origin");
+            if (referer) headers.Referer = referer;
+            if (origin) headers.Origin = origin;
+            out.push({
+              url,
+              mime: format === "hls" ? "application/x-mpegURL" : "video/mp4",
+              headers,
+              subtitles: subs,
+              label: `${tr.track.toUpperCase()} · ${String(prov?.provider || "miruro")} · ${String(srv?.server || "")}`.slice(0, 40),
+            });
+          }
+        }
+      }
+    }
+  }
+  return out;
 }
 
 function buildAudioAlternatives(id, slug, ep, currentAudio) {
@@ -81,10 +131,7 @@ function buildAudioAlternatives(id, slug, ep, currentAudio) {
 
 function buildStreamHeaders(streamUrl, explicitHeaders, authHeaders) {
   if (explicitHeaders && typeof explicitHeaders === "object") {
-    const clean = { ...explicitHeaders };
-    delete clean.Origin;
-    delete clean.origin;
-    return clean;
+    return { ...explicitHeaders };
   }
   if (isMiruroHost(streamUrl)) {
     return {
@@ -107,36 +154,26 @@ export const resolve = withExportMiddleware("resolve", async (ctx, ref, options 
 
   const watchData = await fetchWatch(parsed.id, parsed.slug, { ep, audio }, ctx);
 
-  // Strict source-status validation probe (non-blocking if player backend is transitioning)
-  try {
-    await fetchSourceStatus({ id: parsed.id, n: ep, track: audio }, ctx);
-  } catch (err) {
-    logger.warn("resolve", ctx.corrId, "source_status_skip", {
-      kind: err?.kind || "ERR",
-    });
-  }
-
-  const extracted = collectWatchStreams(watchData.merged);
   const authHeaders = getAuthHeaders(watchData.watchUrl);
+  const sourcesData = findSourcesData(watchData.merged, watchData.nodes);
+  const candidates = sourcesData ? collectCandidates(sourcesData, audio).slice(0, MAX_CANDIDATES) : [];
+  logger.info("resolve", ctx.corrId, "sources", { ep, audio, candidates: candidates.length });
 
-  if (extracted.streams.length > 0) {
-    const primary = extracted.streams[0];
-    const primaryHeaders = buildStreamHeaders(primary.url, primary.headers, authHeaders);
-    const rest = extracted.streams.slice(1, 5).map((s) => {
-      const hdrs = buildStreamHeaders(s.url, s.headers, authHeaders);
-      return {
-        url: s.url,
-        label: s.label,
-        ...(hdrs ? { headers: hdrs } : {}),
-      };
+  if (candidates.length > 0) {
+    const toStream = (c) => ({
+      url: c.url,
+      mime: c.mime,
+      label: c.label,
+      headers: { ...c.headers, ...(authHeaders["User-Agent"] ? { "User-Agent": authHeaders["User-Agent"] } : {}) },
     });
-
+    const primary = candidates[0];
     return {
-      url: primary.url,
-      ...(primaryHeaders ? { headers: primaryHeaders } : {}),
-      ...(extracted.subtitles.length ? { subtitles: extracted.subtitles.slice(0, 10) } : {}),
-      ...(extracted.skip ? { skip: extracted.skip } : {}),
-      alternatives: [...rest, ...buildAudioAlternatives(parsed.id, parsed.slug, ep, audio)],
+      ...toStream(primary),
+      ...(primary.subtitles.length ? { subtitles: primary.subtitles } : {}),
+      alternatives: [
+        ...candidates.slice(1).map(toStream),
+        ...buildAudioAlternatives(parsed.id, parsed.slug, ep, audio),
+      ],
     };
   }
 
@@ -153,17 +190,18 @@ export const resolve = withExportMiddleware("resolve", async (ctx, ref, options 
       headers: captureHeaders,
     });
 
-    const streamUrl =
-      captured?.url ||
-      (Array.isArray(captured?.urls) ? captured.urls.find((u) => typeof u === "string" && u.startsWith("https://")) : null);
+    // KinoBrowserCapture answers { media: [{url, mime, headers}], subtitles, finalUrl }.
+    const media = Array.isArray(captured?.media) ? captured.media.find((m) => typeof m?.url === "string" && m.url.startsWith("https://")) : null;
+    const streamUrl = media ? media.url : null;
 
     if (streamUrl) {
-      const resolvedHeaders = buildStreamHeaders(streamUrl, captured.headers, authHeaders);
+      const resolvedHeaders = buildStreamHeaders(streamUrl, media.headers, authHeaders);
       return {
         url: streamUrl,
         ...(resolvedHeaders ? { headers: resolvedHeaders } : {}),
+        ...(media.mime ? { mime: media.mime } : {}),
         ...(Array.isArray(captured.subtitles) && captured.subtitles.length
-          ? { subtitles: captured.subtitles }
+          ? { subtitles: captured.subtitles.slice(0, 10).map((s) => ({ lang: s.lang || "und", url: s.url })) }
           : {}),
         alternatives: buildAudioAlternatives(parsed.id, parsed.slug, ep, audio),
       };

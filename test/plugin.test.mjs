@@ -202,11 +202,6 @@ test("catalog uses tolerant validation while resolve handles /watch redirects an
   assert.equal(homeChecked.drops.length, 0);
   assert.equal(homeChecked.value.length, 3);
 
-  const searchRaw = await plugin.search({ q: "Slime" });
-  const searchChecked = checkOutput("search", searchRaw, manifest);
-  assert.equal(searchChecked.drops.length, 0);
-  assert.equal(searchChecked.value.items[0].title, "Tensei shitara Slime Datta Ken");
-
   const epsRaw = await plugin.episodes("vtupV7d-fI4muvuKv11-3-_mTsTFvLjA::black-clover-season-2");
   const epsChecked = checkOutput("episodes", epsRaw, manifest);
   assert.equal(epsChecked.drops.length, 0);
@@ -597,4 +592,24 @@ test("Horario on the screen draws a timetable: day headings and each show with e
   assert.match(tiles[0].subtitle, /^(Episodio \d+|Nuevo episodio) · (SUB|DUB)$/);
   assert.equal(tiles[0].trailing.timeFormat, "clock");
   assert.ok(!col.some((n) => /^herocard$/i.test(n.type)), "no hero on Horario");
+});
+
+test("screen search hands any failure to Kino's search, and settings offer a copyable log", async () => {
+  const broken = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.pathname === "/search/__data.json") return new Response("<html>nope</html>", { status: 404, headers: { "content-type": "text/html" } });
+    if (u.pathname === "/api/search/browse") throw new Error("must not be called");
+    return createFixtureFetch()(url, init);
+  };
+  const { kino } = createKino(manifest, { fetchImpl: broken });
+  const { plugin } = await loadPlugin(join(ROOT, "plugin.js"), kino);
+  const out = await plugin.screenEvent({ name: "runSearch", value: "jujutsu", state: { tab: "search" }, route: { name: "main" } });
+  assert.equal(JSON.stringify(out.go), JSON.stringify({ search: { q: "jujutsu" } }));
+  assert.equal(out.state.cfExpired, false);
+  const tree = await plugin.screen({ route: { name: "main", params: {} }, state: { tab: "settings" }, device: "phone", lang: "es" });
+  const checked = checkScreenTree(tree, "es", undefined, { allowSeries: true, settings: manifest.settings, apiVersion: 20 });
+  assert.equal(checked.dropped.length, 0, JSON.stringify(checked.dropped));
+  const json = JSON.stringify(checked.tree);
+  assert.ok(json.includes("copyLogBtn"));
+  assert.ok(json.includes("screen_search_handoff"), "log text carries the handoff");
 });

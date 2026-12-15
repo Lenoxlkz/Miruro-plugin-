@@ -539,8 +539,9 @@ export async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor 
     }
   }
 
-  // Hidden browser fallback (passes Cloudflare without saved cookies). First page only.
-  if (!cursor && canUseBrowserPage(ctx)) {
+  // Hidden browser fallback (passes Cloudflare without saved cookies). First page only; never mask HTTP 400 sort errors.
+  const isHttp400 = pageErr instanceof MiruroError && pageErr.kind === ERROR_KIND.HTTP_ERROR && /HTTP 400/.test(String(pageErr.message));
+  if (!cursor && !isHttp400 && canUseBrowserPage(ctx)) {
     try {
       const res = await searchViaBrowserPage(query, ctx);
       if (res.items.length > 0 || query) {
@@ -638,6 +639,95 @@ export async function fetchSvelteKitPage(path, ctx = {}, maxRedirects = 3, seenP
   };
 }
 
+const SORT_KEY_PARAM = {
+  pop: "-popularity",
+  tr: "-trending",
+  def: "",
+};
+
+const SORT_FALLBACK_ORDER = {
+  tr: ["tr", "pop", "def"],
+  pop: ["pop", "def"],
+  def: ["def"],
+};
+
+function parseCategoryCursor(cursor, defaultSortKey = "pop") {
+  const raw = typeof cursor === "string" ? cursor.trim() : "";
+  if (!raw) return { kind: "first", sortKey: defaultSortKey, rawCursor: "" };
+  if (raw.startsWith("tk:")) {
+    return { kind: "trendingSk", sortKey: "tr", rawCursor: raw.slice(3) };
+  }
+  const m = raw.match(/^s:(pop|tr|def):([\s\S]*)$/);
+  if (m) {
+    return { kind: "search", sortKey: m[1], rawCursor: m[2] };
+  }
+  return { kind: "search", sortKey: defaultSortKey, rawCursor: raw };
+}
+
+function encodeCategoryCursor(kind, sortKey, rawCursor) {
+  if (kind === "trendingSk") {
+    return rawCursor ? `tk:${rawCursor}` : null;
+  }
+  if (rawCursor === null || rawCursor === undefined) return null;
+  return `s:${sortKey}:${rawCursor}`;
+}
+
+async function fetchSearchSortPage({ sortKey = "pop", rawCursor = "", seenIds = null, limit = 24 } = {}, ctx = {}) {
+  await null;
+  const seen = new Set(seenIds instanceof Set ? seenIds : Array.isArray(seenIds) ? seenIds : []);
+  const candidates = rawCursor ? [sortKey] : (SORT_FALLBACK_ORDER[sortKey] || ["pop", "def"]);
+
+  let usedSortKey = sortKey;
+  let nextRaw = rawCursor;
+  const collected = [];
+
+  for (let hop = 0; hop < 2; hop++) {
+    let page = null;
+    let lastErr = null;
+    const trySorts = hop === 0 ? candidates : [usedSortKey];
+
+    for (const sk of trySorts) {
+      try {
+        page = await searchBrowse(
+          {
+            q: "",
+            limit,
+            type: "ANIME",
+            cursor: nextRaw,
+            sort: SORT_KEY_PARAM[sk] ?? "",
+          },
+          ctx,
+        );
+        usedSortKey = sk;
+        break;
+      } catch (err) {
+        lastErr = err;
+        const is400 = err instanceof MiruroError && err.kind === ERROR_KIND.HTTP_ERROR && /HTTP 400/.test(String(err.message));
+        if (!is400) throw err;
+      }
+    }
+
+    if (!page) {
+      throw lastErr || new MiruroError("unavailable", ERROR_KIND.HTTP_ERROR, "Paged catalog unavailable");
+    }
+
+    for (const it of page.items || []) {
+      if (it && it.id && !seen.has(it.id)) {
+        seen.add(it.id);
+        collected.push(it);
+      }
+    }
+
+    nextRaw = page.next || null;
+    if (collected.length > 0 || !nextRaw) break;
+  }
+
+  return {
+    items: collected,
+    next: nextRaw ? encodeCategoryCursor("search", usedSortKey, nextRaw) : null,
+  };
+}
+
 /**
  * Discover: /discover/__data.json answers { lens: {id,label,tagline}, spotlights: [camelCase anime], picks: [anime] }.
  * Miruro has been moving this page around, so when it is gone (404) or empty the row falls back to the most popular
@@ -646,10 +736,16 @@ export async function fetchSvelteKitPage(path, ctx = {}, maxRedirects = 3, seenP
 export async function fetchDiscover(ctx = {}) {
   await null;
   const cached = readCache("discover");
-  if (cached) return cached;
+  if (cached) {
+    return {
+      ...cached,
+      next: cached.next !== undefined ? cached.next : (cached.items?.length > 0 ? "s:pop:" : null),
+    };
+  }
 
   let items = [];
   let label = "";
+  let next = null;
   try {
     const decoded = await fetchSvelteKitPage("/discover/__data.json?x-sveltekit-invalidated=01", ctx);
     const data = decoded.merged || {};
@@ -667,6 +763,11 @@ export async function fetchDiscover(ctx = {}) {
     }
     if (items.length === 0) items = extractAnimeListFromNodes(data, 36);
     if (data.lens && typeof data.lens.label === "string") label = data.lens.label.slice(0, 60);
+    if (items.length > 0) {
+      next = data.hasMore && typeof data.nextCursor === "string" && data.nextCursor
+        ? encodeCategoryCursor("search", "pop", data.nextCursor)
+        : "s:pop:";
+    }
   } catch (err) {
     // A Cloudflare challenge blocks every page alike: report it instead of asking another page.
     if (err instanceof MiruroError && err.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) throw err;
@@ -676,28 +777,86 @@ export async function fetchDiscover(ctx = {}) {
   if (items.length === 0) {
     const popular = await searchBrowse({ sort: "-popularity", limit: 24 }, ctx);
     items = popular.items;
+    next = popular.next ? encodeCategoryCursor("search", "pop", popular.next) : null;
   }
 
-  const result = { items: items.slice(0, 40), label };
+  const result = { items: items.slice(0, 40), label, next };
   if (result.items.length > 0) writeCache("discover", result);
   return result;
+}
+
+export async function fetchDiscoverPage({ cursor = "", seenIds = null } = {}, ctx = {}) {
+  await null;
+  const parsed = parseCategoryCursor(cursor, "pop");
+  if (parsed.kind === "first") {
+    return fetchDiscover(ctx);
+  }
+  return fetchSearchSortPage(
+    { sortKey: parsed.sortKey || "pop", rawCursor: parsed.rawCursor, seenIds, limit: 24 },
+    ctx,
+  );
 }
 
 export async function fetchTrending({ season = "", year = "" } = {}, ctx = {}) {
   await null;
   const cacheKey = `trending_${season || "cur"}_${year || "cur"}`;
   const cached = readCache(cacheKey);
-  if (cached) return cached;
+  if (cached) {
+    return {
+      ...cached,
+      next: cached.next !== undefined ? cached.next : (cached.items?.length > 0 ? "s:tr:" : null),
+    };
+  }
 
   const params = new URLSearchParams({ "x-sveltekit-invalidated": "01" });
   if (season) params.set("season", String(season).toUpperCase());
   if (year) params.set("year", String(year));
 
   const decoded = await fetchSvelteKitPage(`/trending/__data.json?${params.toString()}`, ctx);
-  const items = extractAnimeListFromNodes(decoded.merged, 36);
-  const result = { items, raw: decoded.merged };
+  const data = decoded.merged || {};
+  const items = extractAnimeListFromNodes(data, 36);
+  const next =
+    data.hasMore && typeof data.nextCursor === "string" && data.nextCursor
+      ? encodeCategoryCursor("trendingSk", "tr", data.nextCursor)
+      : items.length > 0
+        ? "s:tr:"
+        : null;
+  const result = { items, raw: data, next };
   if (items.length > 0) writeCache(cacheKey, result);
   return result;
+}
+
+export async function fetchTrendingPage({ season = "", year = "", cursor = "", seenIds = null } = {}, ctx = {}) {
+  await null;
+  const parsed = parseCategoryCursor(cursor, "tr");
+  if (parsed.kind === "first") {
+    return fetchTrending({ season, year }, ctx);
+  }
+  if (parsed.kind === "trendingSk") {
+    const params = new URLSearchParams({ "x-sveltekit-invalidated": "01", cursor: parsed.rawCursor });
+    if (season) params.set("season", String(season).toUpperCase());
+    if (year) params.set("year", String(year));
+    const decoded = await fetchSvelteKitPage(`/trending/__data.json?${params.toString()}`, ctx);
+    const data = decoded.merged || {};
+    const seen = new Set(seenIds instanceof Set ? seenIds : Array.isArray(seenIds) ? seenIds : []);
+    const items = extractAnimeListFromNodes(data, 36).filter((it) => {
+      if (!it?.id || seen.has(it.id)) return false;
+      seen.add(it.id);
+      return true;
+    });
+    if (items.length > 0) {
+      const next =
+        data.hasMore && typeof data.nextCursor === "string" && data.nextCursor
+          ? encodeCategoryCursor("trendingSk", "tr", data.nextCursor)
+          : "s:tr:";
+      return { items, next };
+    }
+    return fetchSearchSortPage({ sortKey: "tr", rawCursor: "", seenIds: seen, limit: 24 }, ctx);
+  }
+  return fetchSearchSortPage(
+    { sortKey: parsed.sortKey || "tr", rawCursor: parsed.rawCursor, seenIds, limit: 24 },
+    ctx,
+  );
 }
 
 function relativeAiring(airingAt, now) {

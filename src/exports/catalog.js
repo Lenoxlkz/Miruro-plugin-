@@ -7,7 +7,9 @@ import { MiruroError, ERROR_KIND } from "../core/errors.js";
 import {
   searchBrowse,
   fetchDiscover,
+  fetchDiscoverPage,
   fetchTrending,
+  fetchTrendingPage,
   fetchSchedule,
   fetchInfo,
   parseRef,
@@ -104,19 +106,20 @@ export const home = withExportMiddleware("home", async (ctx) => {
 export const browse = withExportMiddleware("browse", async (ctx, categoryOrRef, cursor) => {
   await null;
   const key = String(categoryOrRef?.id || categoryOrRef?.ref || categoryOrRef || "trending").toLowerCase();
+  const cur = typeof cursor === "string" ? cursor : "";
   if (key === "discover" || key === "descubrir") {
-    const res = await fetchDiscover(ctx);
-    return { items: res.items, next: null };
+    const res = await fetchDiscoverPage({ cursor: cur }, ctx);
+    return { items: res.items, next: res.next || null };
   }
   if (key === "schedule" || key === "horario") {
     const res = await fetchSchedule(ctx);
     return { items: res.items, next: null };
   }
-  if (key === "anime" && cursor) {
-    return searchBrowse({ q: "", limit: 24, type: "ANIME", cursor: String(cursor) }, ctx);
+  if (key === "anime" && cur) {
+    return searchBrowse({ q: "", limit: 24, type: "ANIME", cursor: cur }, ctx);
   }
-  const res = await fetchTrending({}, ctx);
-  return { items: res.items, next: null };
+  const res = await fetchTrendingPage({ cursor: cur }, ctx);
+  return { items: res.items, next: res.next || null };
 });
 
 export const episodes = withExportMiddleware("episodes", async (ctx, ref) => {

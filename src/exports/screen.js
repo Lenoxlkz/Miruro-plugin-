@@ -14,7 +14,9 @@ import {
 import {
   cleanSlug,
   fetchTrending,
+  fetchTrendingPage,
   fetchDiscover,
+  fetchDiscoverPage,
   fetchSchedule,
   fetchInfo,
   searchBrowse,
@@ -338,12 +340,58 @@ function buildHomeBody(state, device) {
       });
     }
 
-    children.push({
-      type: "titleGrid",
-      key: `grid_${category}`,
-      columns: { compact: 2, medium: 4, expanded: 5 },
-      items: items.slice(0, 30).map(stripScreenOnly).map(withScreenOpenArgs),
-    });
+    const gridItems = items.slice(0, 120).map(stripScreenOnly).map(withScreenOpenArgs);
+    const chunkSize = 60;
+    for (let offset = 0; offset < gridItems.length; offset += chunkSize) {
+      const chunkIdx = Math.floor(offset / chunkSize);
+      children.push({
+        type: "titleGrid",
+        key: chunkIdx === 0 ? `grid_${category}` : `grid_${category}_${chunkIdx}`,
+        columns: { compact: 2, medium: 4, expanded: 5 },
+        items: gridItems.slice(offset, offset + chunkSize),
+      });
+    }
+
+    if (category === "trending" || category === "discover") {
+      const hasMore = state.hasMore?.[category] !== false && items.length < 120;
+      if (hasMore) {
+        children.push({
+          type: "Row",
+          key: `loadMoreRow_${category}`,
+          wrap: true,
+          gap: 12,
+          crossAxis: "center",
+          children: [
+            {
+              type: "ElevatedButton",
+              key: "loadMoreBtn",
+              icon: "add",
+              labelText: "Ver más",
+              labelTextEn: "Load more",
+              loading: state.loadingMore === category,
+              onPressed: { event: "loadMore", arg: category, timeoutMs: 20000 },
+            },
+            {
+              type: "Text",
+              style: "caption",
+              color: "muted",
+              text: `${items.length} títulos cargados`,
+              textEn: `${items.length} titles loaded`,
+            },
+          ],
+        });
+      } else {
+        children.push({
+          type: "Text",
+          key: `loadMoreEnd_${category}`,
+          style: "caption",
+          color: "muted",
+          canRequestFocus: true,
+          text: `Mostrando todos los títulos disponibles (${items.length})`,
+          textEn: `Showing all available titles (${items.length})`,
+        });
+      }
+    }
   }
 
   return {
@@ -862,17 +910,18 @@ export const screen = withScreenMiddleware("screen", async (_ctx, payload = {}) 
 async function loadCategoryData(category, ctx) {
   await null;
   if (category === "discover") {
-    const res = await fetchDiscover(ctx);
-    return res.items;
+    const res = await fetchDiscoverPage({}, ctx);
+    return { items: res.items, cursor: res.next || "", hasMore: Boolean(res.next) };
   }
   if (category === "schedule") {
     const res = await fetchSchedule(ctx);
     const byRef = new Map((Array.isArray(res.airing) ? res.airing : []).map((a) => [a.ref, a]));
     // The screen draws Horario as a timetable: keep when each title airs next beside it.
-    return res.items.map((it) => (byRef.has(it.ref) ? { ...it, airing: byRef.get(it.ref) } : it));
+    const items = res.items.map((it) => (byRef.has(it.ref) ? { ...it, airing: byRef.get(it.ref) } : it));
+    return { items, cursor: "", hasMore: false };
   }
-  const res = await fetchTrending({}, ctx);
-  return res.items;
+  const res = await fetchTrendingPage({}, ctx);
+  return { items: res.items, cursor: res.next || "", hasMore: Boolean(res.next) };
 }
 
 async function loadDetailFromArgs(args, ctx) {
@@ -955,16 +1004,19 @@ const screenEventRaw = withScreenMiddleware(
       }
 
       const category = state.category || "trending";
-      const items = await loadCategoryData(category, ctx);
+      const loaded = await loadCategoryData(category, ctx);
       return {
         state: {
           tab: state.tab || "home",
           category,
           loading: false,
+          loadingMore: null,
           cfExpired: false,
           errorKind: null,
           errorMessage: null,
-          items: { ...(state.items || {}), [category]: items },
+          items: { ...(state.items || {}), [category]: loaded.items },
+          cursors: { ...(state.cursors || {}), [category]: loaded.cursor },
+          hasMore: { ...(state.hasMore || {}), [category]: loaded.hasMore },
         },
       };
     }
@@ -1002,17 +1054,109 @@ const screenEventRaw = withScreenMiddleware(
         }
       }
 
-      const items = await loadCategoryData(category, ctx);
+      if (name === "selectCategory" && Array.isArray(state.items?.[category]) && state.items[category].length > 0) {
+        return {
+          state: {
+            category,
+            loading: false,
+            loadingMore: null,
+            errorKind: null,
+            errorMessage: null,
+          },
+        };
+      }
+
+      const loaded = await loadCategoryData(category, ctx);
       return {
         state: {
           category,
           loading: false,
+          loadingMore: null,
           cfExpired: false,
           errorKind: null,
           errorMessage: null,
-          items: { ...(state.items || {}), [category]: items },
+          items: { ...(state.items || {}), [category]: loaded.items },
+          cursors: { ...(state.cursors || {}), [category]: loaded.cursor },
+          hasMore: { ...(state.hasMore || {}), [category]: loaded.hasMore },
         },
       };
+    }
+
+    if (name === "loadMore") {
+      const category = arg === "discover" || arg === "trending" ? arg : state.category || "trending";
+      if (category !== "trending" && category !== "discover") return null;
+
+      const existing = Array.isArray(state.items?.[category]) ? state.items[category] : [];
+      if (state.hasMore?.[category] === false || existing.length >= 120) {
+        return {
+          state: {
+            loadingMore: null,
+            hasMore: { ...(state.hasMore || {}), [category]: false },
+          },
+          toast: isEnglish() ? "No more titles to load." : "No hay más títulos para cargar.",
+        };
+      }
+
+      const seenIds = new Set(existing.map((it) => it?.id).filter(Boolean));
+      const cursor = state.cursors?.[category] || (category === "discover" ? "s:pop:" : "s:tr:");
+
+      try {
+        const page =
+          category === "discover"
+            ? await fetchDiscoverPage({ cursor, seenIds }, ctx)
+            : await fetchTrendingPage({ cursor, seenIds }, ctx);
+
+        const additions = [];
+        for (const it of page.items || []) {
+          if (it && it.id && !seenIds.has(it.id)) {
+            seenIds.add(it.id);
+            additions.push(it);
+          }
+        }
+
+        const merged = [...existing, ...additions].slice(0, 120);
+        const hasMore = additions.length > 0 && Boolean(page.next) && merged.length < 120;
+
+        if (additions.length === 0) {
+          return {
+            state: {
+              loadingMore: null,
+              cfExpired: false,
+              cursors: { ...(state.cursors || {}), [category]: "" },
+              hasMore: { ...(state.hasMore || {}), [category]: false },
+            },
+            toast: isEnglish() ? "No more new titles to show." : "No hay más títulos nuevos para mostrar.",
+          };
+        }
+
+        return {
+          state: {
+            loading: false,
+            loadingMore: null,
+            cfExpired: false,
+            errorKind: null,
+            errorMessage: null,
+            items: { ...(state.items || {}), [category]: merged },
+            cursors: { ...(state.cursors || {}), [category]: hasMore ? page.next : "" },
+            hasMore: { ...(state.hasMore || {}), [category]: hasMore },
+          },
+        };
+      } catch (err) {
+        const kind = err instanceof MiruroError ? err.kind : ERROR_KIND.INTERNAL;
+        const kinoCode = err instanceof MiruroError ? err.kinoCode : "unavailable";
+        const isCf = kind === ERROR_KIND.CLOUDFLARE_CHALLENGE;
+        logger.warn("screenEvent", ctx.corrId || "-", "screen_load_more_failed", {
+          category,
+          kind: String(kind),
+        });
+        return {
+          state: {
+            loadingMore: null,
+            ...(isCf ? { cfExpired: true } : {}),
+          },
+          toast: buildUserMessage(kind, kinoCode),
+        };
+      }
     }
 
     if (name === "openDetail") {
@@ -1035,15 +1179,18 @@ const screenEventRaw = withScreenMiddleware(
       const category = state.category || "trending";
       if (!Array.isArray(state.items?.[category]) || state.items[category].length === 0) {
         try {
-          const items = await loadCategoryData(category, ctx);
+          const loaded = await loadCategoryData(category, ctx);
           return {
             route: { pop: true },
             state: {
               loading: false,
+              loadingMore: null,
               cfExpired: false,
               errorKind: null,
               errorMessage: null,
-              items: { ...(state.items || {}), [category]: items },
+              items: { ...(state.items || {}), [category]: loaded.items },
+              cursors: { ...(state.cursors || {}), [category]: loaded.cursor },
+              hasMore: { ...(state.hasMore || {}), [category]: loaded.hasMore },
             },
           };
         } catch {
@@ -1207,17 +1354,20 @@ const screenEventRaw = withScreenMiddleware(
       }
 
       const category = state.category || "trending";
-      const items = await loadCategoryData(category, ctx);
+      const loaded = await loadCategoryData(category, ctx);
       return {
         ...clearManualConfig,
         state: {
           loading: false,
+          loadingMore: null,
           cfExpired: false,
           errorKind: null,
           errorMessage: null,
           searchErrorKind: null,
           searchErrorMessage: null,
-          items: { ...(state.items || {}), [category]: items },
+          items: { ...(state.items || {}), [category]: loaded.items },
+          cursors: { ...(state.cursors || {}), [category]: loaded.cursor },
+          hasMore: { ...(state.hasMore || {}), [category]: loaded.hasMore },
         },
         toast: isEnglish() ? "Session saved. Catalog updated." : "Sesión guardada. Catálogo actualizado.",
       };
@@ -1289,9 +1439,9 @@ function slimItem(item, keepDetail) {
   return out;
 }
 
-function slimList(list, keepFirstDetail) {
+function slimList(list, keepFirstDetail, maxItems = 120) {
   if (!Array.isArray(list)) return list;
-  return list.slice(0, 30).map((it, i) => slimItem(it, keepFirstDetail && i === 0));
+  return list.slice(0, maxItems).map((it, i) => slimItem(it, keepFirstDetail && i === 0));
 }
 
 function stateBytes(st) {
@@ -1311,20 +1461,31 @@ export function fitScreenState(res, prevState = {}) {
   const lists = base.items && typeof base.items === "object" ? base.items : null;
   if (lists) {
     const items = {};
-    for (const [k, v] of Object.entries(lists)) items[k] = slimList(v, true);
+    for (const [k, v] of Object.entries(lists)) {
+      items[k] = slimList(v, true, k === current ? 120 : 24);
+    }
     st.items = items;
   }
-  if (Array.isArray(base.searchResults)) st.searchResults = slimList(base.searchResults, false);
+  if (Array.isArray(base.searchResults)) st.searchResults = slimList(base.searchResults, false, 30);
   if (stateBytes(merged()) > STATE_BUDGET && st.items) {
     const keep = {};
     if (st.items[current]) keep[current] = st.items[current];
     st.items = keep;
   }
   if (stateBytes(merged()) > STATE_BUDGET && base.detail && Array.isArray(base.detail.episodes)) {
-    st.detail = { ...base.detail, episodes: base.detail.episodes.slice(0, 200) };
+    st.detail = { ...base.detail, episodes: base.detail.episodes.slice(0, 120) };
   }
   if (stateBytes(merged()) > STATE_BUDGET && Array.isArray(st.searchResults)) {
     st.searchResults = st.searchResults.slice(0, 12);
+  }
+  if (stateBytes(merged()) > STATE_BUDGET && st.items?.[current]) {
+    for (const cap of [90, 60, 40, 24]) {
+      if (st.items[current].length > cap) {
+        st.items = { ...st.items, [current]: st.items[current].slice(0, cap) };
+        st.hasMore = { ...(base.hasMore || {}), [current]: false };
+      }
+      if (stateBytes(merged()) <= STATE_BUDGET) break;
+    }
   }
   return { ...res, state: st };
 }

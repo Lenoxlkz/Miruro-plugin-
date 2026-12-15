@@ -228,7 +228,7 @@ export default function PluginInspector() {
           <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-start">
             <div className="max-w-2xl space-y-3">
               <p className="font-mono text-xs font-medium text-indigo-600">
-                miruro-anime v{bundle?.manifest?.version || "1.4.7"} · apiVersion {bundle?.manifest?.apiVersion || 9} · Mejoras 14, 20 y 25
+                miruro-anime v{bundle?.manifest?.version || "1.4.8"} · apiVersion {bundle?.manifest?.apiVersion || 9} · Mejoras 14, 20 y 25
               </p>
               <h1 className="font-[family-name:var(--font-display)] text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
                 Plugin de Miruro para Kino en teléfono y televisor

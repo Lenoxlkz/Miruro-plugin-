@@ -710,3 +710,174 @@ test("screen search hands any failure to Kino's search, and settings offer a cop
   const checked2 = checkScreenTree(tree2, "es", undefined, { allowSeries: true, settings: manifest.settings, apiVersion: 20 });
   assert.equal(checked2.dropped.length, 0, JSON.stringify(checked2.dropped));
 });
+
+test("Tendencias y Descubrir render Ver más button, load more pages cleanly, and stay within Kino limits", async () => {
+  const seenUrls = [];
+  const pagedFetch = async (url, init = {}) => {
+    const u = new URL(url);
+    seenUrls.push(u.pathname + u.search);
+    if (u.pathname === "/trending/__data.json") {
+      return jsonResponse(fixtures.trendingData);
+    }
+    if (u.pathname === "/discover/__data.json") {
+      return jsonResponse(realPage("discover"));
+    }
+    if (u.pathname === "/search/__data.json") {
+      const sort = u.searchParams.get("sort") || "";
+      const cursor = u.searchParams.get("cursor") || "";
+      if (sort === "-trending") {
+        return jsonResponse({ message: "Unsupported sort" }, 400);
+      }
+      if (!cursor) {
+        return jsonResponse({
+          type: "data",
+          nodes: [
+            {
+              type: "data",
+              data: [
+                { mode: 1, items: 2, nextCursor: 3, hasMore: true },
+                "anime",
+                [4],
+                "cursor_page_2",
+                { id: 5, title: 6, format: 7, cover_url: 8 },
+                "extra-trend-1",
+                { romaji: 9, english: 9 },
+                "TV",
+                "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx5001.jpg",
+                "Frieren Beyond Page 2",
+              ],
+            },
+          ],
+        });
+      }
+      if (cursor === "cursor_page_2") {
+        return jsonResponse({
+          type: "data",
+          nodes: [
+            {
+              type: "data",
+              data: [
+                { mode: 1, items: 2, nextCursor: -1, hasMore: false },
+                "anime",
+                [3],
+                { id: 4, title: 5, format: 6, cover_url: 7 },
+                "extra-trend-2",
+                { romaji: 8, english: 8 },
+                "TV",
+                "https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx5002.jpg",
+                "Apothecary Diaries Page 3",
+              ],
+            },
+          ],
+        });
+      }
+    }
+    return createFixtureFetch()(url, init);
+  };
+
+  const { kino } = createKino(manifest, { fetchImpl: pagedFetch });
+  const { plugin } = await loadPlugin(join(ROOT, "plugin.js"), kino);
+
+  // 1) Initial Tendencias open shows "Ver más" button on both phone and TV
+  const openRes = await plugin.screenEvent({ name: "open", route: { name: "main", params: {} }, state: {} });
+  assert.equal(openRes.state.items.trending.length, 1);
+  assert.equal(openRes.state.hasMore.trending, true);
+
+  for (const device of ["phone", "tv"]) {
+    const tree = await plugin.screen({ route: { name: "main", params: {} }, state: openRes.state, device, lang: "es" });
+    const checked = checkScreenTree(tree, "es", undefined, { allowSeries: true, settings: manifest.settings, apiVersion: 20 });
+    assert.equal(checked.dropped.length, 0, `${device} drops: ${JSON.stringify(checked.dropped)}`);
+    const json = JSON.stringify(checked.tree);
+    assert.ok(json.includes("loadMoreBtn"), `${device} must include Ver más button`);
+    assert.ok(json.includes("Ver más"), `${device} must show Ver más label`);
+  }
+
+  // 2) Tapping Ver más in Tendencias falls back cleanly from -trending 400 -> -popularity and appends item
+  const load1 = await plugin.screenEvent({
+    name: "loadMore",
+    arg: "trending",
+    state: openRes.state,
+    route: { name: "main", params: {} },
+  });
+  assert.equal(load1.state.items.trending.length, 2);
+  assert.equal(load1.state.items.trending[1].title, "Frieren Beyond Page 2");
+  assert.equal(load1.state.hasMore.trending, true);
+  assert.ok(seenUrls.some((u) => u.includes("sort=-trending")), "tries -trending first");
+  assert.ok(seenUrls.some((u) => u.includes("sort=-popularity")), "falls back to -popularity on 400");
+
+  // 3) Second tap loads final page and marks hasMore false
+  const load2 = await plugin.screenEvent({
+    name: "loadMore",
+    arg: "trending",
+    state: { ...openRes.state, ...load1.state },
+    route: { name: "main", params: {} },
+  });
+  assert.equal(load2.state.items.trending.length, 3);
+  assert.equal(load2.state.hasMore.trending, false);
+  const endTree = await plugin.screen({
+    route: { name: "main", params: {} },
+    state: { ...openRes.state, ...load1.state, ...load2.state },
+    device: "phone",
+    lang: "es",
+  });
+  const endChecked = checkScreenTree(endTree, "es", undefined, { allowSeries: true, settings: manifest.settings, apiVersion: 20 });
+  assert.equal(endChecked.dropped.length, 0);
+  assert.ok(JSON.stringify(endChecked.tree).includes("Mostrando todos los títulos disponibles (3)"));
+
+  // 4) Switching to Descubrir loads Descubrir items + Ver más and loads page 2 via loadMore
+  const discSel = await plugin.screenEvent({
+    name: "selectCategory",
+    value: "discover",
+    state: { ...openRes.state, ...load1.state, ...load2.state },
+    route: { name: "main", params: {} },
+  });
+  assert.equal(discSel.state.category, "discover");
+  assert.ok(discSel.state.items.discover.length >= 5);
+  assert.equal(discSel.state.hasMore.discover, true);
+
+  const discState = { ...openRes.state, ...load1.state, ...load2.state, ...discSel.state };
+  const discMore = await plugin.screenEvent({
+    name: "loadMore",
+    arg: "discover",
+    state: discState,
+    route: { name: "main", params: {} },
+  });
+  assert.ok(discMore.state.items.discover.length > discSel.state.items.discover.length);
+  assert.ok(discMore.state.items.discover.some((it) => it.title === "Frieren Beyond Page 2"));
+
+  // 5) Over 60 items chunk into multiple titleGrids cleanly (no maxFlatTitles drop!) & stay under 64 KB
+  const bigList = Array.from({ length: 75 }, (_, i) => ({
+    id: `bulk-${i}`,
+    ref: `bulk-${i}::anime-${i}`,
+    kind: "series",
+    title: `Anime ${i}`,
+    poster: `https://s4.anilist.co/file/anilistcdn/media/anime/cover/large/bx${2000 + i}.jpg`,
+  }));
+  const bigTree = await plugin.screen({
+    route: { name: "main", params: {} },
+    state: { tab: "home", category: "discover", items: { discover: bigList }, hasMore: { discover: true } },
+    device: "tv",
+    lang: "es",
+  });
+  const bigChecked = checkScreenTree(bigTree, "es", undefined, { allowSeries: true, settings: manifest.settings, apiVersion: 20 });
+  assert.equal(bigChecked.dropped.length, 0, JSON.stringify(bigChecked.dropped));
+  const grids = bigChecked.tree.body.children[0].children.filter((n) => n.type === "titleGrid");
+  assert.equal(grids.length, 2);
+  assert.equal(grids[0].items.length, 60);
+  assert.equal(grids[1].items.length, 15);
+
+  // 6) browse() export paginates both discover and trending with cursors
+  const brDisc1 = checkOutput("browse", await plugin.browse("discover", null), manifest);
+  assert.equal(brDisc1.drops.length, 0);
+  assert.ok(brDisc1.value.next);
+  const brDisc2 = checkOutput("browse", await plugin.browse("discover", brDisc1.value.next), manifest);
+  assert.equal(brDisc2.drops.length, 0);
+  assert.equal(brDisc2.value.items[0].title, "Frieren Beyond Page 2");
+
+  const brTr1 = checkOutput("browse", await plugin.browse("trending", null), manifest);
+  assert.equal(brTr1.drops.length, 0);
+  assert.ok(brTr1.value.next);
+  const brTr2 = checkOutput("browse", await plugin.browse("trending", brTr1.value.next), manifest);
+  assert.equal(brTr2.drops.length, 0);
+  assert.equal(brTr2.value.items[0].title, "Frieren Beyond Page 2");
+});

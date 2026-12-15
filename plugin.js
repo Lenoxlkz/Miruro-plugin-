@@ -1212,7 +1212,8 @@ async function searchBrowse({ q = "", limit = 20, type = "ANIME", cursor = "", s
       if (!(err instanceof MiruroError && err.kind === ERROR_KIND.HTTP_ERROR && /HTTP 400/.test(String(err.message)))) break;
     }
   }
-  if (!cursor && canUseBrowserPage(ctx)) {
+  const isHttp400 = pageErr instanceof MiruroError && pageErr.kind === ERROR_KIND.HTTP_ERROR && /HTTP 400/.test(String(pageErr.message));
+  if (!cursor && !isHttp400 && canUseBrowserPage(ctx)) {
     try {
       const res = await searchViaBrowserPage(query, ctx);
       if (res.items.length > 0 || query) {
@@ -1297,12 +1298,95 @@ async function fetchSvelteKitPage(path, ctx = {}, maxRedirects = 3, seenPaths = 
     finalPath: path
   };
 }
+var SORT_KEY_PARAM = {
+  pop: "-popularity",
+  tr: "-trending",
+  def: ""
+};
+var SORT_FALLBACK_ORDER = {
+  tr: ["tr", "pop", "def"],
+  pop: ["pop", "def"],
+  def: ["def"]
+};
+function parseCategoryCursor(cursor, defaultSortKey = "pop") {
+  const raw = typeof cursor === "string" ? cursor.trim() : "";
+  if (!raw) return { kind: "first", sortKey: defaultSortKey, rawCursor: "" };
+  if (raw.startsWith("tk:")) {
+    return { kind: "trendingSk", sortKey: "tr", rawCursor: raw.slice(3) };
+  }
+  const m = raw.match(/^s:(pop|tr|def):([\s\S]*)$/);
+  if (m) {
+    return { kind: "search", sortKey: m[1], rawCursor: m[2] };
+  }
+  return { kind: "search", sortKey: defaultSortKey, rawCursor: raw };
+}
+function encodeCategoryCursor(kind, sortKey, rawCursor) {
+  if (kind === "trendingSk") {
+    return rawCursor ? `tk:${rawCursor}` : null;
+  }
+  if (rawCursor === null || rawCursor === void 0) return null;
+  return `s:${sortKey}:${rawCursor}`;
+}
+async function fetchSearchSortPage({ sortKey = "pop", rawCursor = "", seenIds = null, limit = 24 } = {}, ctx = {}) {
+  await null;
+  const seen = new Set(seenIds instanceof Set ? seenIds : Array.isArray(seenIds) ? seenIds : []);
+  const candidates = rawCursor ? [sortKey] : SORT_FALLBACK_ORDER[sortKey] || ["pop", "def"];
+  let usedSortKey = sortKey;
+  let nextRaw = rawCursor;
+  const collected = [];
+  for (let hop = 0; hop < 2; hop++) {
+    let page = null;
+    let lastErr = null;
+    const trySorts = hop === 0 ? candidates : [usedSortKey];
+    for (const sk of trySorts) {
+      try {
+        page = await searchBrowse(
+          {
+            q: "",
+            limit,
+            type: "ANIME",
+            cursor: nextRaw,
+            sort: SORT_KEY_PARAM[sk] ?? ""
+          },
+          ctx
+        );
+        usedSortKey = sk;
+        break;
+      } catch (err) {
+        lastErr = err;
+        const is400 = err instanceof MiruroError && err.kind === ERROR_KIND.HTTP_ERROR && /HTTP 400/.test(String(err.message));
+        if (!is400) throw err;
+      }
+    }
+    if (!page) {
+      throw lastErr || new MiruroError("unavailable", ERROR_KIND.HTTP_ERROR, "Paged catalog unavailable");
+    }
+    for (const it of page.items || []) {
+      if (it && it.id && !seen.has(it.id)) {
+        seen.add(it.id);
+        collected.push(it);
+      }
+    }
+    nextRaw = page.next || null;
+    if (collected.length > 0 || !nextRaw) break;
+  }
+  return {
+    items: collected,
+    next: nextRaw ? encodeCategoryCursor("search", usedSortKey, nextRaw) : null
+  };
+}
 async function fetchDiscover(ctx = {}) {
   await null;
   const cached = readCache("discover");
-  if (cached) return cached;
+  if (cached) {
+    return {
+      ...cached,
+      next: cached.next !== void 0 ? cached.next : cached.items?.length > 0 ? "s:pop:" : null
+    };
+  }
   let items = [];
   let label = "";
+  let next = null;
   try {
     const decoded = await fetchSvelteKitPage("/discover/__data.json?x-sveltekit-invalidated=01", ctx);
     const data = decoded.merged || {};
@@ -1320,6 +1404,9 @@ async function fetchDiscover(ctx = {}) {
     }
     if (items.length === 0) items = extractAnimeListFromNodes(data, 36);
     if (data.lens && typeof data.lens.label === "string") label = data.lens.label.slice(0, 60);
+    if (items.length > 0) {
+      next = data.hasMore && typeof data.nextCursor === "string" && data.nextCursor ? encodeCategoryCursor("search", "pop", data.nextCursor) : "s:pop:";
+    }
   } catch (err) {
     if (err instanceof MiruroError && err.kind === ERROR_KIND.CLOUDFLARE_CHALLENGE) throw err;
     logger.warn(ctx.op || "discover", ctx.corrId || "-", "discover_failed", { code: String(err?.kind || err?.code || "error") });
@@ -1327,24 +1414,72 @@ async function fetchDiscover(ctx = {}) {
   if (items.length === 0) {
     const popular = await searchBrowse({ sort: "-popularity", limit: 24 }, ctx);
     items = popular.items;
+    next = popular.next ? encodeCategoryCursor("search", "pop", popular.next) : null;
   }
-  const result = { items: items.slice(0, 40), label };
+  const result = { items: items.slice(0, 40), label, next };
   if (result.items.length > 0) writeCache("discover", result);
   return result;
+}
+async function fetchDiscoverPage({ cursor = "", seenIds = null } = {}, ctx = {}) {
+  await null;
+  const parsed = parseCategoryCursor(cursor, "pop");
+  if (parsed.kind === "first") {
+    return fetchDiscover(ctx);
+  }
+  return fetchSearchSortPage(
+    { sortKey: parsed.sortKey || "pop", rawCursor: parsed.rawCursor, seenIds, limit: 24 },
+    ctx
+  );
 }
 async function fetchTrending({ season = "", year = "" } = {}, ctx = {}) {
   await null;
   const cacheKey = `trending_${season || "cur"}_${year || "cur"}`;
   const cached = readCache(cacheKey);
-  if (cached) return cached;
+  if (cached) {
+    return {
+      ...cached,
+      next: cached.next !== void 0 ? cached.next : cached.items?.length > 0 ? "s:tr:" : null
+    };
+  }
   const params = new URLSearchParams({ "x-sveltekit-invalidated": "01" });
   if (season) params.set("season", String(season).toUpperCase());
   if (year) params.set("year", String(year));
   const decoded = await fetchSvelteKitPage(`/trending/__data.json?${params.toString()}`, ctx);
-  const items = extractAnimeListFromNodes(decoded.merged, 36);
-  const result = { items, raw: decoded.merged };
+  const data = decoded.merged || {};
+  const items = extractAnimeListFromNodes(data, 36);
+  const next = data.hasMore && typeof data.nextCursor === "string" && data.nextCursor ? encodeCategoryCursor("trendingSk", "tr", data.nextCursor) : items.length > 0 ? "s:tr:" : null;
+  const result = { items, raw: data, next };
   if (items.length > 0) writeCache(cacheKey, result);
   return result;
+}
+async function fetchTrendingPage({ season = "", year = "", cursor = "", seenIds = null } = {}, ctx = {}) {
+  await null;
+  const parsed = parseCategoryCursor(cursor, "tr");
+  if (parsed.kind === "first") {
+    return fetchTrending({ season, year }, ctx);
+  }
+  if (parsed.kind === "trendingSk") {
+    const params = new URLSearchParams({ "x-sveltekit-invalidated": "01", cursor: parsed.rawCursor });
+    if (season) params.set("season", String(season).toUpperCase());
+    if (year) params.set("year", String(year));
+    const decoded = await fetchSvelteKitPage(`/trending/__data.json?${params.toString()}`, ctx);
+    const data = decoded.merged || {};
+    const seen = new Set(seenIds instanceof Set ? seenIds : Array.isArray(seenIds) ? seenIds : []);
+    const items = extractAnimeListFromNodes(data, 36).filter((it) => {
+      if (!it?.id || seen.has(it.id)) return false;
+      seen.add(it.id);
+      return true;
+    });
+    if (items.length > 0) {
+      const next = data.hasMore && typeof data.nextCursor === "string" && data.nextCursor ? encodeCategoryCursor("trendingSk", "tr", data.nextCursor) : "s:tr:";
+      return { items, next };
+    }
+    return fetchSearchSortPage({ sortKey: "tr", rawCursor: "", seenIds: seen, limit: 24 }, ctx);
+  }
+  return fetchSearchSortPage(
+    { sortKey: parsed.sortKey || "tr", rawCursor: parsed.rawCursor, seenIds, limit: 24 },
+    ctx
+  );
 }
 function relativeAiring(airingAt, now) {
   const diff = airingAt - now;
@@ -1677,19 +1812,20 @@ var home = withExportMiddleware("home", async (ctx) => {
 var browse = withExportMiddleware("browse", async (ctx, categoryOrRef, cursor) => {
   await null;
   const key = String(categoryOrRef?.id || categoryOrRef?.ref || categoryOrRef || "trending").toLowerCase();
+  const cur = typeof cursor === "string" ? cursor : "";
   if (key === "discover" || key === "descubrir") {
-    const res2 = await fetchDiscover(ctx);
-    return { items: res2.items, next: null };
+    const res2 = await fetchDiscoverPage({ cursor: cur }, ctx);
+    return { items: res2.items, next: res2.next || null };
   }
   if (key === "schedule" || key === "horario") {
     const res2 = await fetchSchedule(ctx);
     return { items: res2.items, next: null };
   }
-  if (key === "anime" && cursor) {
-    return searchBrowse({ q: "", limit: 24, type: "ANIME", cursor: String(cursor) }, ctx);
+  if (key === "anime" && cur) {
+    return searchBrowse({ q: "", limit: 24, type: "ANIME", cursor: cur }, ctx);
   }
-  const res = await fetchTrending({}, ctx);
-  return { items: res.items, next: null };
+  const res = await fetchTrendingPage({ cursor: cur }, ctx);
+  return { items: res.items, next: res.next || null };
 });
 var episodes = withExportMiddleware("episodes", async (ctx, ref) => {
   await null;
@@ -3007,12 +3143,57 @@ function buildHomeBody(state, device) {
         ]
       });
     }
-    children.push({
-      type: "titleGrid",
-      key: `grid_${category}`,
-      columns: { compact: 2, medium: 4, expanded: 5 },
-      items: items.slice(0, 30).map(stripScreenOnly).map(withScreenOpenArgs)
-    });
+    const gridItems = items.slice(0, 120).map(stripScreenOnly).map(withScreenOpenArgs);
+    const chunkSize = 60;
+    for (let offset = 0; offset < gridItems.length; offset += chunkSize) {
+      const chunkIdx = Math.floor(offset / chunkSize);
+      children.push({
+        type: "titleGrid",
+        key: chunkIdx === 0 ? `grid_${category}` : `grid_${category}_${chunkIdx}`,
+        columns: { compact: 2, medium: 4, expanded: 5 },
+        items: gridItems.slice(offset, offset + chunkSize)
+      });
+    }
+    if (category === "trending" || category === "discover") {
+      const hasMore = state.hasMore?.[category] !== false && items.length < 120;
+      if (hasMore) {
+        children.push({
+          type: "Row",
+          key: `loadMoreRow_${category}`,
+          wrap: true,
+          gap: 12,
+          crossAxis: "center",
+          children: [
+            {
+              type: "ElevatedButton",
+              key: "loadMoreBtn",
+              icon: "add",
+              labelText: "Ver más",
+              labelTextEn: "Load more",
+              loading: state.loadingMore === category,
+              onPressed: { event: "loadMore", arg: category, timeoutMs: 2e4 }
+            },
+            {
+              type: "Text",
+              style: "caption",
+              color: "muted",
+              text: `${items.length} títulos cargados`,
+              textEn: `${items.length} titles loaded`
+            }
+          ]
+        });
+      } else {
+        children.push({
+          type: "Text",
+          key: `loadMoreEnd_${category}`,
+          style: "caption",
+          color: "muted",
+          canRequestFocus: true,
+          text: `Mostrando todos los títulos disponibles (${items.length})`,
+          textEn: `Showing all available titles (${items.length})`
+        });
+      }
+    }
   }
   return {
     type: "SingleChildScrollView",
@@ -3477,16 +3658,17 @@ var screen = withScreenMiddleware("screen", async (_ctx, payload = {}) => {
 async function loadCategoryData(category, ctx) {
   await null;
   if (category === "discover") {
-    const res2 = await fetchDiscover(ctx);
-    return res2.items;
+    const res2 = await fetchDiscoverPage({}, ctx);
+    return { items: res2.items, cursor: res2.next || "", hasMore: Boolean(res2.next) };
   }
   if (category === "schedule") {
     const res2 = await fetchSchedule(ctx);
     const byRef = new Map((Array.isArray(res2.airing) ? res2.airing : []).map((a) => [a.ref, a]));
-    return res2.items.map((it) => byRef.has(it.ref) ? { ...it, airing: byRef.get(it.ref) } : it);
+    const items = res2.items.map((it) => byRef.has(it.ref) ? { ...it, airing: byRef.get(it.ref) } : it);
+    return { items, cursor: "", hasMore: false };
   }
-  const res = await fetchTrending({}, ctx);
-  return res.items;
+  const res = await fetchTrendingPage({}, ctx);
+  return { items: res.items, cursor: res.next || "", hasMore: Boolean(res.next) };
 }
 async function loadDetailFromArgs(args, ctx) {
   await null;
@@ -3561,16 +3743,19 @@ var screenEventRaw = withScreenMiddleware(
         }
       }
       const category = state.category || "trending";
-      const items = await loadCategoryData(category, ctx);
+      const loaded = await loadCategoryData(category, ctx);
       return {
         state: {
           tab: state.tab || "home",
           category,
           loading: false,
+          loadingMore: null,
           cfExpired: false,
           errorKind: null,
           errorMessage: null,
-          items: { ...state.items || {}, [category]: items }
+          items: { ...state.items || {}, [category]: loaded.items },
+          cursors: { ...state.cursors || {}, [category]: loaded.cursor },
+          hasMore: { ...state.hasMore || {}, [category]: loaded.hasMore }
         }
       };
     }
@@ -3597,17 +3782,97 @@ var screenEventRaw = withScreenMiddleware(
           return { state: { detail, cfExpired: false } };
         }
       }
-      const items = await loadCategoryData(category, ctx);
+      if (name === "selectCategory" && Array.isArray(state.items?.[category]) && state.items[category].length > 0) {
+        return {
+          state: {
+            category,
+            loading: false,
+            loadingMore: null,
+            errorKind: null,
+            errorMessage: null
+          }
+        };
+      }
+      const loaded = await loadCategoryData(category, ctx);
       return {
         state: {
           category,
           loading: false,
+          loadingMore: null,
           cfExpired: false,
           errorKind: null,
           errorMessage: null,
-          items: { ...state.items || {}, [category]: items }
+          items: { ...state.items || {}, [category]: loaded.items },
+          cursors: { ...state.cursors || {}, [category]: loaded.cursor },
+          hasMore: { ...state.hasMore || {}, [category]: loaded.hasMore }
         }
       };
+    }
+    if (name === "loadMore") {
+      const category = arg === "discover" || arg === "trending" ? arg : state.category || "trending";
+      if (category !== "trending" && category !== "discover") return null;
+      const existing = Array.isArray(state.items?.[category]) ? state.items[category] : [];
+      if (state.hasMore?.[category] === false || existing.length >= 120) {
+        return {
+          state: {
+            loadingMore: null,
+            hasMore: { ...state.hasMore || {}, [category]: false }
+          },
+          toast: isEnglish() ? "No more titles to load." : "No hay más títulos para cargar."
+        };
+      }
+      const seenIds = new Set(existing.map((it) => it?.id).filter(Boolean));
+      const cursor = state.cursors?.[category] || (category === "discover" ? "s:pop:" : "s:tr:");
+      try {
+        const page = category === "discover" ? await fetchDiscoverPage({ cursor, seenIds }, ctx) : await fetchTrendingPage({ cursor, seenIds }, ctx);
+        const additions = [];
+        for (const it of page.items || []) {
+          if (it && it.id && !seenIds.has(it.id)) {
+            seenIds.add(it.id);
+            additions.push(it);
+          }
+        }
+        const merged = [...existing, ...additions].slice(0, 120);
+        const hasMore = additions.length > 0 && Boolean(page.next) && merged.length < 120;
+        if (additions.length === 0) {
+          return {
+            state: {
+              loadingMore: null,
+              cfExpired: false,
+              cursors: { ...state.cursors || {}, [category]: "" },
+              hasMore: { ...state.hasMore || {}, [category]: false }
+            },
+            toast: isEnglish() ? "No more new titles to show." : "No hay más títulos nuevos para mostrar."
+          };
+        }
+        return {
+          state: {
+            loading: false,
+            loadingMore: null,
+            cfExpired: false,
+            errorKind: null,
+            errorMessage: null,
+            items: { ...state.items || {}, [category]: merged },
+            cursors: { ...state.cursors || {}, [category]: hasMore ? page.next : "" },
+            hasMore: { ...state.hasMore || {}, [category]: hasMore }
+          }
+        };
+      } catch (err) {
+        const kind = err instanceof MiruroError ? err.kind : ERROR_KIND.INTERNAL;
+        const kinoCode = err instanceof MiruroError ? err.kinoCode : "unavailable";
+        const isCf = kind === ERROR_KIND.CLOUDFLARE_CHALLENGE;
+        logger.warn("screenEvent", ctx.corrId || "-", "screen_load_more_failed", {
+          category,
+          kind: String(kind)
+        });
+        return {
+          state: {
+            loadingMore: null,
+            ...isCf ? { cfExpired: true } : {}
+          },
+          toast: buildUserMessage(kind, kinoCode)
+        };
+      }
     }
     if (name === "openDetail") {
       const detailArgs = typeof arg === "string" ? { ref: arg } : arg || {};
@@ -3628,15 +3893,18 @@ var screenEventRaw = withScreenMiddleware(
       const category = state.category || "trending";
       if (!Array.isArray(state.items?.[category]) || state.items[category].length === 0) {
         try {
-          const items = await loadCategoryData(category, ctx);
+          const loaded = await loadCategoryData(category, ctx);
           return {
             route: { pop: true },
             state: {
               loading: false,
+              loadingMore: null,
               cfExpired: false,
               errorKind: null,
               errorMessage: null,
-              items: { ...state.items || {}, [category]: items }
+              items: { ...state.items || {}, [category]: loaded.items },
+              cursors: { ...state.cursors || {}, [category]: loaded.cursor },
+              hasMore: { ...state.hasMore || {}, [category]: loaded.hasMore }
             }
           };
         } catch {
@@ -3783,17 +4051,20 @@ var screenEventRaw = withScreenMiddleware(
         }
       }
       const category = state.category || "trending";
-      const items = await loadCategoryData(category, ctx);
+      const loaded = await loadCategoryData(category, ctx);
       return {
         ...clearManualConfig,
         state: {
           loading: false,
+          loadingMore: null,
           cfExpired: false,
           errorKind: null,
           errorMessage: null,
           searchErrorKind: null,
           searchErrorMessage: null,
-          items: { ...state.items || {}, [category]: items }
+          items: { ...state.items || {}, [category]: loaded.items },
+          cursors: { ...state.cursors || {}, [category]: loaded.cursor },
+          hasMore: { ...state.hasMore || {}, [category]: loaded.hasMore }
         },
         toast: isEnglish() ? "Session saved. Catalog updated." : "Sesión guardada. Catálogo actualizado."
       };
@@ -3856,9 +4127,9 @@ function slimItem(item, keepDetail) {
   }
   return out;
 }
-function slimList(list, keepFirstDetail) {
+function slimList(list, keepFirstDetail, maxItems = 120) {
   if (!Array.isArray(list)) return list;
-  return list.slice(0, 30).map((it, i) => slimItem(it, keepFirstDetail && i === 0));
+  return list.slice(0, maxItems).map((it, i) => slimItem(it, keepFirstDetail && i === 0));
 }
 function stateBytes(st) {
   try {
@@ -3876,20 +4147,31 @@ function fitScreenState(res, prevState = {}) {
   const lists = base.items && typeof base.items === "object" ? base.items : null;
   if (lists) {
     const items = {};
-    for (const [k, v] of Object.entries(lists)) items[k] = slimList(v, true);
+    for (const [k, v] of Object.entries(lists)) {
+      items[k] = slimList(v, true, k === current ? 120 : 24);
+    }
     st.items = items;
   }
-  if (Array.isArray(base.searchResults)) st.searchResults = slimList(base.searchResults, false);
+  if (Array.isArray(base.searchResults)) st.searchResults = slimList(base.searchResults, false, 30);
   if (stateBytes(merged()) > STATE_BUDGET && st.items) {
     const keep = {};
     if (st.items[current]) keep[current] = st.items[current];
     st.items = keep;
   }
   if (stateBytes(merged()) > STATE_BUDGET && base.detail && Array.isArray(base.detail.episodes)) {
-    st.detail = { ...base.detail, episodes: base.detail.episodes.slice(0, 200) };
+    st.detail = { ...base.detail, episodes: base.detail.episodes.slice(0, 120) };
   }
   if (stateBytes(merged()) > STATE_BUDGET && Array.isArray(st.searchResults)) {
     st.searchResults = st.searchResults.slice(0, 12);
+  }
+  if (stateBytes(merged()) > STATE_BUDGET && st.items?.[current]) {
+    for (const cap of [90, 60, 40, 24]) {
+      if (st.items[current].length > cap) {
+        st.items = { ...st.items, [current]: st.items[current].slice(0, cap) };
+        st.hasMore = { ...base.hasMore || {}, [current]: false };
+      }
+      if (stateBytes(merged()) <= STATE_BUDGET) break;
+    }
   }
   return { ...res, state: st };
 }

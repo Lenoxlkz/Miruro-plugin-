@@ -48,9 +48,19 @@ function headerValue(h, name) {
 }
 
 function subtitleLang(s) {
-  const lang = String(s?.language || "").toLowerCase();
+  const lang = String(s?.language || s?.lang || "").toLowerCase();
   const label = String(s?.label || "").toLowerCase();
-  if (lang === "es" || lang === "spa" || lang.startsWith("es-") || label.includes("spanish") || label.includes("español")) return "es";
+  if (
+    lang === "es" ||
+    lang === "spa" ||
+    lang.startsWith("es-") ||
+    label.includes("spanish") ||
+    label.includes("español") ||
+    label.includes("latino") ||
+    label.includes("castellano")
+  ) {
+    return "es";
+  }
   if (lang === "en" || lang === "eng" || lang.startsWith("en-") || label.includes("english")) return "en";
   if (lang === "pt" || lang === "por" || lang.startsWith("pt-") || label.includes("portug")) return "pt";
   return "";
@@ -59,12 +69,15 @@ function subtitleLang(s) {
 function pickSubtitles(subs) {
   if (!Array.isArray(subs)) return [];
   const out = [];
+  const seen = new Set();
   const order = ["es", "en", "pt"];
   for (let o = 0; o < order.length; o++) {
     for (let i = 0; i < subs.length; i++) {
       const s = subs[i];
-      const file = typeof s?.file === "string" ? s.file.trim() : "";
-      if (!file.startsWith("https://") || subtitleLang(s) !== order[o]) continue;
+      const rawFile = typeof s?.file === "string" ? s.file : typeof s?.url === "string" ? s.url : "";
+      const file = rawFile.trim();
+      if (!file.startsWith("https://") || seen.has(file) || subtitleLang(s) !== order[o]) continue;
+      seen.add(file);
       out.push({ lang: order[o], url: file, format: String(s?.format || "").toLowerCase() });
       if (out.length >= 6) return out;
     }
@@ -91,7 +104,7 @@ function collectCandidates(sourcesData, audio) {
       const providers = (Array.isArray(tr.providers) ? tr.providers.slice() : []).sort((a, b) => rank(a) - rank(b));
       for (let p = 0; p < providers.length; p++) {
         const prov = providers[p];
-        const subs = tr.track === "ssub" ? pickSubtitles(prov?.subtitles) : [];
+        const subs = pickSubtitles(prov?.subtitles);
         const servers = Array.isArray(prov?.servers) ? prov.servers : [];
         for (let s = 0; s < servers.length; s++) {
           const srv = servers[s];

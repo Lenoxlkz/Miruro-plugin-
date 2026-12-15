@@ -110,9 +110,9 @@ const ENDPOINTS = [
   },
   {
     route: "/watch/{id}/{slug}/__data.json",
-    format: "SvelteKit devalue",
+    format: "SvelteKit NDJSON",
     uso: "resolve · download",
-    detalle: "Validación estricta, redirecciones multi-salto, streams HLS/MP4 y subtítulos.",
+    detalle: "Streams HLS/MP4, subtítulos ASS/SRT convertidos a WebVTT con posición y saltos.",
   },
   {
     route: "/api/source-status",
@@ -228,7 +228,7 @@ export default function PluginInspector() {
           <div className="flex flex-col justify-between gap-6 lg:flex-row lg:items-start">
             <div className="max-w-2xl space-y-3">
               <p className="font-mono text-xs font-medium text-indigo-600">
-                miruro-anime · apiVersion 6 · Mejoras 14 (Screen) y 20 (Kino Social)
+                miruro-anime v{bundle?.manifest?.version || "1.4.7"} · apiVersion {bundle?.manifest?.apiVersion || 9} · Mejoras 14, 20 y 25
               </p>
               <h1 className="font-[family-name:var(--font-display)] text-2xl font-bold tracking-tight text-slate-900 sm:text-3xl">
                 Plugin de Miruro para Kino en teléfono y televisor
@@ -279,7 +279,7 @@ export default function PluginInspector() {
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">
                 <p className="text-xs text-slate-500">Compatibilidad</p>
                 <p className="mt-1 font-mono text-lg font-semibold text-slate-900 tabular-nums">
-                  API 6 → 20
+                  API 9 → 25
                 </p>
               </div>
               <div className="rounded-xl border border-slate-200 bg-slate-50 p-3.5">

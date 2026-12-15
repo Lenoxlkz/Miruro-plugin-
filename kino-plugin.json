@@ -1,7 +1,7 @@
 {
   "id": "miruro-anime",
   "name": "Miruro Anime",
-  "version": "1.4.6",
+  "version": "1.4.7",
   "apiVersion": 9,
   "fetchHosts": "any",
   "entry": "plugin.js",

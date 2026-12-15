@@ -471,6 +471,92 @@ test("resolve prefers soft subs and inlines ASS (.jpeg) as WebVTT text", async (
   assert.equal(subRequests[0].headers.Origin || subRequests[0].headers.origin, "https://ultracloud.example");
 });
 
+const COMPLEX_POSITIONED_ASS = [
+  "[Script Info]",
+  "ScriptType: v4.00+",
+  "PlayResX: 1920",
+  "PlayResY: 1080",
+  "",
+  "[V4+ Styles]",
+  "Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding",
+  "Style: Default,Arial,60,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,2,20,20,30,1",
+  "Style: TopSign,Arial,54,&H00FFFFFF,&H000000FF,&H00000000,&H00000000,0,0,0,0,100,100,0,0,1,2,2,8,20,20,30,1",
+  "",
+  "[Events]",
+  "Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text",
+  "Dialogue: 0,0:00:10.00,0:00:13.00,Default,,0,0,0,,¿Qué haces aquí?",
+  "Dialogue: 0,0:00:10.00,0:00:13.00,TopSign,,0,0,0,,CUARTEL GENERAL",
+  "Dialogue: 1,0:00:10.00,0:00:13.00,TopSign,,0,0,0,,CUARTEL GENERAL",
+  "Dialogue: 0,0:00:11.00,0:00:12.50,Default,,0,0,0,,{\\an8}Nota superior",
+  "Dialogue: 0,0:00:20.00,0:00:22.00,Default,,0,0,0,,{\\pos(960,108)}Título arriba",
+  "Dialogue: 0,0:00:20.00,0:00:22.00,Default,,0,0,0,,Diálogo simultáneo abajo",
+].join("\n");
+
+test("assToVtt separates top signs from bottom dialogue, avoids duplicate layers, and stacks concurrent top cues", async () => {
+  const { assToVtt } = await import("../src/api/subtitles.js");
+  const vtt = assToVtt(COMPLEX_POSITIONED_ASS);
+  const blocks = vtt.trim().split("\n\n").slice(1);
+
+  assert.equal(blocks.length, 5, "Duplicate Layer 1 top clone should collapse cleanly");
+  assert.ok(blocks[0].startsWith("00:00:10.000 --> 00:00:13.000 line:6% position:50% align:center\nCUARTEL GENERAL"));
+  assert.equal(blocks[1], "00:00:10.000 --> 00:00:13.000\n¿Qué haces aquí?");
+  assert.ok(
+    blocks[2].startsWith("00:00:11.000 --> 00:00:12.500 line:14% position:50% align:center\nNota superior"),
+    "Concurrent top caption moves to line:14% instead of colliding or dropping to bottom",
+  );
+  assert.ok(blocks[3].startsWith("00:00:20.000 --> 00:00:22.000 line:10% position:50% align:center\nTítulo arriba"));
+  assert.equal(blocks[4], "00:00:20.000 --> 00:00:22.000\nDiálogo simultáneo abajo");
+});
+
+test("resolve converts ASS-tagged SRT (.txt/.jpeg fallback) into positioned WebVTT", async () => {
+  const taggedSrt = [
+    "1",
+    "00:00:05,000 --> 00:00:08,000",
+    "{\\an8}OP: Canción de apertura",
+    "",
+    "2",
+    "00:00:05,000 --> 00:00:08,000",
+    "Diálogo en el suelo",
+  ].join("\n");
+
+  const sources = {
+    episodeNumber: 1,
+    providerOrder: ["sun"],
+    tracks: [
+      {
+        track: "ssub",
+        providers: [{
+          provider: "sun",
+          subtitles: [
+            { language: "es", label: "Español Latino", file: "https://subs.example/es.txt", format: "", default: true },
+          ],
+          servers: [{ server: "s", headers: { Referer: "https://ultracloud.example/" }, streams: [{ url: "https://cdn.example/s.m3u8", format: "hls" }] }],
+        }],
+      },
+    ],
+  };
+  const body = [
+    JSON.stringify({ type: "data", nodes: [{ type: "data", data: [{ sourcesData: 1, episodeNumber: 2 }, ["Promise", 3], 1, 9] }] }),
+    JSON.stringify({ type: "chunk", id: 9, data: devalueFlatten(sources) }),
+  ].join("\n");
+
+  const base = createFixtureFetch();
+  const fetchImpl = async (url, init = {}) => {
+    const u = new URL(url);
+    if (u.hostname === "subs.example") return new Response(taggedSrt, { status: 200 });
+    if (u.pathname.startsWith("/watch/")) return jsonResponse(body);
+    return base(url, init);
+  };
+  const { kino } = createKino(manifest, { fetchImpl, config: { audioPref: "sub" } });
+  const { plugin } = await loadPlugin(join(ROOT, "plugin.js"), kino);
+  const raw = await plugin.resolve("vtupV7d-fI4muvuKv11-3-_mTsTFvLjA::black-clover-season-2::1::sub");
+  const checked = checkOutput("resolve", raw, manifest);
+  assert.equal(checked.drops.length, 0);
+  assert.equal(checked.value.subtitles[0].format, "vtt");
+  assert.ok(checked.value.subtitles[0].text.includes("line:6% position:50% align:center\nOP: Canción de apertura"));
+  assert.ok(checked.value.subtitles[0].text.includes("00:00:05.000 --> 00:00:08.000\nDiálogo en el suelo"));
+});
+
 // ---- real page data (miruro.cx, Nov 2026) for discover, search and schedule ----
 
 const realPage = (name) => readFileSync(join(ROOT, `test/real/${name}.json`), "utf8");
